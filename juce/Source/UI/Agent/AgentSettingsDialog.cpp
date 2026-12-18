@@ -10,6 +10,7 @@
 
 #include "AgentSettingsDialog.h"
 #include "../Theme/ColourScheme.h"
+#include "../../Application/UpdateManager.h"
 #include "../../Communication/AgentBridgeClient.h"
 #include <cmath>
 #include <memory>
@@ -465,6 +466,16 @@ public:
     void setLicenseKeyInputForTesting(const juce::String& key) { commercialPlanCard.setLicenseKeyInputForTesting(key); }
     void triggerActivateLicenseForTesting() { commercialPlanCard.triggerActivateLicenseForTesting(); }
     void triggerDeactivateLicenseForTesting() { commercialPlanCard.triggerDeactivateLicenseForTesting(); }
+    void setUpdateStatus(const juce::String& statusText,
+                         bool updateAvailable,
+                         const juce::String& latestVersion)
+    {
+        commercialPlanCard.setUpdateStatus(statusText, updateAvailable, latestVersion);
+    }
+    juce::String getUpdateStatusTextForTest() const { return commercialPlanCard.getUpdateStatusTextForTest(); }
+    bool isInstallUpdateEnabledForTest() const { return commercialPlanCard.isInstallUpdateEnabledForTest(); }
+    void triggerCheckForUpdatesForTesting() { commercialPlanCard.triggerCheckForUpdatesForTesting(); }
+    void triggerInstallUpdateForTesting() { commercialPlanCard.triggerInstallUpdateForTesting(); }
 
     void triggerAsyncRelayoutForTest()
     {
@@ -1105,6 +1116,25 @@ private:
             applySponsorFeedBtn.onClick = [this]() { applySponsorFeedUrl(); };
             addAndMakeVisible(applySponsorFeedBtn);
 
+            updateStatusLabel.setText(
+                "Apollo v" + juce::String(ApolloUpdates::kCurrentAppVersion) + " - Up to date",
+                juce::dontSendNotification);
+            updateStatusLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
+            updateStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            updateStatusLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(updateStatusLabel);
+
+            styleButton(checkUpdatesBtn, false);
+            checkUpdatesBtn.setTooltip("Check Apollo update manifest for a newer verified release");
+            checkUpdatesBtn.onClick = [this]() { triggerCheckForUpdates(); };
+            addAndMakeVisible(checkUpdatesBtn);
+
+            styleButton(installUpdateBtn, true);
+            installUpdateBtn.setEnabled(false);
+            installUpdateBtn.setTooltip("Download, verify SHA-256 checksum, and launch the Apollo upgrade installer");
+            installUpdateBtn.onClick = [this]() { triggerInstallUpdate(); };
+            addAndMakeVisible(installUpdateBtn);
+
             refreshLicenseStatusUi();
             refreshCreditsSummaryText();
         }
@@ -1201,6 +1231,60 @@ private:
             triggerDeactivateLicense();
         }
 
+        void setUpdateStatus(const juce::String& statusText,
+                             bool updateAvailable,
+                             const juce::String& latestVersion)
+        {
+            const juce::String trimmedVersion = latestVersion.trim();
+
+            juce::String displayText = statusText.trim();
+            if (displayText.isEmpty())
+            {
+                if (updateAvailable && trimmedVersion.isNotEmpty())
+                    displayText = "Update v" + trimmedVersion + " available";
+                else if (updateAvailable)
+                    displayText = "Update available";
+                else
+                    displayText = "Apollo v" + juce::String(ApolloUpdates::kCurrentAppVersion) + " - Up to date";
+            }
+
+            updateStatusLabel.setText(displayText, juce::dontSendNotification);
+            updateStatusLabel.setColour(
+                juce::Label::textColourId,
+                updateAvailable ? AppColours::success : AppColours::textSecondary);
+            installUpdateBtn.setEnabled(updateAvailable);
+            if (updateAvailable && trimmedVersion.isNotEmpty())
+            {
+                installUpdateBtn.setTooltip(
+                    "Download, verify SHA-256, and install Apollo v" + trimmedVersion);
+            }
+            else
+            {
+                installUpdateBtn.setTooltip(
+                    "Download, verify SHA-256 checksum, and launch the Apollo upgrade installer");
+            }
+        }
+
+        juce::String getUpdateStatusTextForTest() const
+        {
+            return updateStatusLabel.getText();
+        }
+
+        bool isInstallUpdateEnabledForTest() const
+        {
+            return installUpdateBtn.isEnabled();
+        }
+
+        void triggerCheckForUpdatesForTesting()
+        {
+            triggerCheckForUpdates();
+        }
+
+        void triggerInstallUpdateForTesting()
+        {
+            triggerInstallUpdate();
+        }
+
         ApolloMonetization::PlanTier getSelectedPlanTier() const
         {
             const int sel = planTierCombo.getSelectedId();
@@ -1252,6 +1336,9 @@ private:
                 && isParentOf(&sponsorFeedLabel)
                 && isParentOf(&sponsorFeedInput)
                 && isParentOf(&applySponsorFeedBtn)
+                && isParentOf(&updateStatusLabel)
+                && isParentOf(&checkUpdatesBtn)
+                && isParentOf(&installUpdateBtn)
                 && planTierCombo.isVisible()
                 && licenseKeyEditor.isVisible()
                 && activateLicenseBtn.isVisible()
@@ -1260,10 +1347,13 @@ private:
                 && licenseStatusLabel.isVisible()
                 && creditsSummaryLabel.isVisible()
                 && sponsorFeedInput.isVisible()
-                && applySponsorFeedBtn.isVisible();
+                && applySponsorFeedBtn.isVisible()
+                && updateStatusLabel.isVisible()
+                && checkUpdatesBtn.isVisible()
+                && installUpdateBtn.isVisible();
         }
 
-        int getPreferredHeight() const { return 148; }
+        int getPreferredHeight() const { return 178; }
 
         void paint(juce::Graphics& g) override
         {
@@ -1309,6 +1399,14 @@ private:
             applySponsorFeedBtn.setBounds(feedRow.removeFromRight(68));
             feedRow.removeFromRight(6);
             sponsorFeedInput.setBounds(feedRow);
+            r.removeFromTop(6);
+
+            auto updateRow = r.removeFromTop(24);
+            installUpdateBtn.setBounds(updateRow.removeFromRight(106));
+            updateRow.removeFromRight(5);
+            checkUpdatesBtn.setBounds(updateRow.removeFromRight(106));
+            updateRow.removeFromRight(6);
+            updateStatusLabel.setBounds(updateRow);
         }
 
     private:
@@ -1456,6 +1554,22 @@ private:
                 owner.onLicenseDeactivateRequested();
         }
 
+        void triggerCheckForUpdates()
+        {
+            tab.setFeedbackMessage("Checking for Apollo updates...", AppColours::textSecondary);
+            if (owner.onCheckForUpdatesRequested)
+                owner.onCheckForUpdatesRequested();
+        }
+
+        void triggerInstallUpdate()
+        {
+            if (!installUpdateBtn.isEnabled())
+                return;
+            tab.setFeedbackMessage("Downloading and verifying Apollo update...", AppColours::textSecondary);
+            if (owner.onInstallUpdateRequested)
+                owner.onInstallUpdateRequested();
+        }
+
         void refreshCreditsSummaryText()
         {
             juce::StringArray prettyProviders;
@@ -1542,6 +1656,9 @@ private:
         juce::Label sponsorFeedLabel;
         juce::TextEditor sponsorFeedInput;
         juce::TextButton applySponsorFeedBtn { "Apply" };
+        juce::Label updateStatusLabel;
+        juce::TextButton checkUpdatesBtn { "Check Updates" };
+        juce::TextButton installUpdateBtn { "Install Update" };
         ApolloMonetization::LicenseState currentLicenseState;
         int64_t creditsBalanceMicroUsd = 0;
         juce::StringArray gatewayProviders { "openai", "anthropic", "xai", "google" };
@@ -5297,6 +5414,47 @@ void AgentSettingsContent::triggerDeactivateLicenseForTesting()
 {
     if (providersAuthTab != nullptr)
         providersAuthTab->triggerDeactivateLicenseForTesting();
+}
+
+void AgentSettingsContent::setUpdateStatus(const juce::String& statusText,
+                                           bool updateAvailable,
+                                           const juce::String& latestVersion)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setUpdateStatus(statusText, updateAvailable, latestVersion);
+}
+
+void AgentSettingsContent::setFeedbackStatus(const juce::String& message, bool isError)
+{
+    if (providersAuthTab != nullptr)
+    {
+        const juce::Colour colour = isError
+            ? AppColours::error
+            : (message.trimEnd().endsWith("...") ? AppColours::textSecondary : AppColours::success);
+        providersAuthTab->setFeedbackMessage(message, colour);
+    }
+}
+
+juce::String AgentSettingsContent::getUpdateStatusTextForTest() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getUpdateStatusTextForTest() : juce::String();
+}
+
+bool AgentSettingsContent::isInstallUpdateEnabledForTest() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isInstallUpdateEnabledForTest();
+}
+
+void AgentSettingsContent::triggerCheckForUpdatesForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerCheckForUpdatesForTesting();
+}
+
+void AgentSettingsContent::triggerInstallUpdateForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerInstallUpdateForTesting();
 }
 
 void AgentSettingsContent::focusNeuralStemsSection()

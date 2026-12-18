@@ -68,6 +68,16 @@ public:
     void triggerActivateLicenseForTesting();
     void triggerDeactivateLicenseForTesting();
 
+    // Slice 23E: In-App SHA-256 Auto-Update UI controls & live feedback helper
+    void setUpdateStatus(const juce::String& statusText,
+                         bool updateAvailable,
+                         const juce::String& latestVersion = {});
+    void setFeedbackStatus(const juce::String& message, bool isError = false);
+    juce::String getUpdateStatusTextForTest() const;
+    bool isInstallUpdateEnabledForTest() const;
+    void triggerCheckForUpdatesForTesting();
+    void triggerInstallUpdateForTesting();
+
     // Slice 16.2: Providers scroll-lock headless test helpers
     int getProvidersScrollYForTest() const;
     int getNeuralStemsHeaderYForTest() const;
@@ -190,6 +200,8 @@ public:
     std::function<void(const juce::String& feedUrl)> onSponsorFeedUrlChanged;
     std::function<void(const juce::String& licenseKey)> onLicenseActivateRequested;
     std::function<void()> onLicenseDeactivateRequested;
+    std::function<void()> onCheckForUpdatesRequested;
+    std::function<void()> onInstallUpdateRequested;
 
 private:
     class ProvidersAuthTab;

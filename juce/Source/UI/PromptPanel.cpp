@@ -17,6 +17,7 @@
 #include "Theme/LayoutConstants.h"
 #include <cmath>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -39,6 +40,30 @@ bool isAsciiDigit(char c)
 bool isAsciiAlnum(char c)
 {
     return isAsciiAlpha(c) || isAsciiDigit(c);
+}
+
+juce::String formatUpdateAvailableStatus(const ApolloUpdates::UpdateManifest& manifest)
+{
+    juce::String versionLabel = manifest.latestVersion.trim();
+    if (versionLabel.startsWithIgnoreCase("v"))
+        versionLabel = versionLabel.substring(1).trim();
+    if (versionLabel.isEmpty())
+        versionLabel = "new";
+
+    juce::String status = "Update v" + versionLabel + " available";
+    if (manifest.sizeBytes > 0)
+    {
+        const double bytes = static_cast<double>(manifest.sizeBytes);
+        constexpr double kBytesPerMb = 1024.0 * 1024.0;
+        constexpr double kBytesPerGb = 1024.0 * 1024.0 * 1024.0;
+        if (bytes >= kBytesPerGb)
+            status << " (" << juce::String(bytes / kBytesPerGb, 1) << " GB)";
+        else if (bytes >= kBytesPerMb)
+            status << " (" << juce::String(static_cast<juce::int64>(std::llround(bytes / kBytesPerMb))) << " MB)";
+        else
+            status << " (" << juce::String(juce::jmax<juce::int64>(1, static_cast<juce::int64>(manifest.sizeBytes / 1024))) << " KB)";
+    }
+    return status;
 }
 
 const juce::Identifier kDurationPresetIdProp("durationPresetId");
@@ -1792,6 +1817,14 @@ PromptPanel::PromptPanel(AppState& state, const juce::File& threadStoreOverride)
     reloadThreadsFromProjectState();
     
     appState.addListener(this);
+
+    // Only run silent startup checks in the real standalone desktop app
+    // so headless unit tests stay 100% deterministic and offline-safe.
+    if (juce::JUCEApplicationBase::isStandaloneApp())
+    {
+        triggerSilentStartupUpdateCheck();
+        triggerSilentStartupLicenseVerify();
+    }
 }
 
 PromptPanel::~PromptPanel()
@@ -2672,6 +2705,261 @@ void PromptPanel::openAgentSettingsDialog(bool focusProvidersTab)
         content.onSponsorFeedUrlChanged = [this](const juce::String& url) {
             appState.setSponsorFeedUrl(url);
         };
+        content.onLicenseActivateRequested = [this](const juce::String& licenseKey) {
+            bool expected = false;
+            if (!licenseOpInFlight.compare_exchange_strong(expected, true))
+            {
+                if (settingsWindow != nullptr)
+                    settingsWindow->getContent().setFeedbackStatus("License operation already in progress...", false);
+                return;
+            }
+
+            if (settingsWindow != nullptr)
+                settingsWindow->getContent().setFeedbackStatus("Activating license key...", false);
+
+            juce::Component::SafePointer<PromptPanel> safeThis(this);
+            ApolloMonetization::LicenseManager mgrCopy = appState.getLicenseManager();
+            const juce::String keyCopy = licenseKey;
+
+            std::thread([safeThis, mgrCopy = std::move(mgrCopy), keyCopy]() mutable {
+                const auto res = mgrCopy.activateLicenseKey(keyCopy);
+                if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+                    return;
+
+                juce::MessageManager::callAsync([safeThis, res]() {
+                    if (safeThis == nullptr)
+                        return;
+
+                    safeThis->licenseOpInFlight.store(false);
+
+                    if (res.ok)
+                    {
+                        safeThis->appState.setLicenseState(res.state);
+                        if (safeThis->settingsWindow != nullptr)
+                        {
+                            auto& dialogContent = safeThis->settingsWindow->getContent();
+                            dialogContent.setLicenseState(res.state);
+                            dialogContent.setCommercialPlanState(
+                                safeThis->appState.getPlanTier(),
+                                safeThis->appState.getSponsorFeedUrl(),
+                                safeThis->appState.getEntitlementState().creditsBalanceMicroUsd);
+                            dialogContent.setFeedbackStatus(
+                                "License activated: " + ApolloMonetization::planTierDisplayName(res.state.planTier),
+                                false);
+                        }
+                    }
+                    else if (safeThis->settingsWindow != nullptr)
+                    {
+                        const juce::String errText = res.errorMessage.isNotEmpty()
+                            ? res.errorMessage
+                            : juce::String("Unable to activate license key.");
+                        safeThis->settingsWindow->getContent().setFeedbackStatus(
+                            "Activation failed: " + errText,
+                            true);
+                    }
+                });
+            }).detach();
+        };
+        content.onLicenseDeactivateRequested = [this]() {
+            bool expected = false;
+            if (!licenseOpInFlight.compare_exchange_strong(expected, true))
+            {
+                if (settingsWindow != nullptr)
+                    settingsWindow->getContent().setFeedbackStatus("License operation already in progress...", false);
+                return;
+            }
+
+            if (settingsWindow != nullptr)
+                settingsWindow->getContent().setFeedbackStatus("Deactivating this device...", false);
+
+            juce::Component::SafePointer<PromptPanel> safeThis(this);
+            ApolloMonetization::LicenseManager mgrCopy = appState.getLicenseManager();
+
+            std::thread([safeThis, mgrCopy = std::move(mgrCopy)]() mutable {
+                const auto res = mgrCopy.deactivateCurrentDevice();
+                if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+                    return;
+
+                juce::MessageManager::callAsync([safeThis, res]() {
+                    if (safeThis == nullptr)
+                        return;
+
+                    safeThis->licenseOpInFlight.store(false);
+                    safeThis->appState.setLicenseState(res.state);
+
+                    if (safeThis->settingsWindow != nullptr)
+                    {
+                        auto& dialogContent = safeThis->settingsWindow->getContent();
+                        dialogContent.setLicenseState(res.state);
+                        dialogContent.setCommercialPlanState(
+                            safeThis->appState.getPlanTier(),
+                            safeThis->appState.getSponsorFeedUrl(),
+                            safeThis->appState.getEntitlementState().creditsBalanceMicroUsd);
+
+                        if (res.ok)
+                        {
+                            dialogContent.setFeedbackStatus(
+                                "Device deactivated. Apollo reverted to Free tier.",
+                                false);
+                        }
+                        else
+                        {
+                            const juce::String errText = res.errorMessage.isNotEmpty()
+                                ? res.errorMessage
+                                : juce::String("Local license cleared, but server could not be reached.");
+                            dialogContent.setFeedbackStatus(
+                                "Deactivation notice: " + errText,
+                                true);
+                        }
+                    }
+                });
+            }).detach();
+        };
+        content.onCheckForUpdatesRequested = [this]() {
+            bool expected = false;
+            if (!updateOpInFlight.compare_exchange_strong(expected, true))
+            {
+                if (settingsWindow != nullptr)
+                    settingsWindow->getContent().setFeedbackStatus("Update operation already in progress...", false);
+                return;
+            }
+
+            if (settingsWindow != nullptr)
+                settingsWindow->getContent().setFeedbackStatus("Checking for updates...", false);
+
+            juce::Component::SafePointer<PromptPanel> safeThis(this);
+            ApolloUpdates::UpdateManager updaterCopy = updateManager;
+
+            std::thread([safeThis, updaterCopy = std::move(updaterCopy)]() mutable {
+                const auto res = updaterCopy.checkForUpdates(ApolloUpdates::kCurrentAppVersion);
+                if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+                    return;
+
+                juce::MessageManager::callAsync([safeThis, res]() {
+                    if (safeThis == nullptr)
+                        return;
+
+                    safeThis->updateOpInFlight.store(false);
+
+                    if (res.ok && res.updateAvailable)
+                    {
+                        safeThis->cachedAvailableUpdate = res.manifest;
+                        safeThis->hasAvailableUpdate = true;
+                        safeThis->cachedUpdateStatusText = formatUpdateAvailableStatus(res.manifest);
+
+                        if (safeThis->settingsWindow != nullptr)
+                        {
+                            auto& dialogContent = safeThis->settingsWindow->getContent();
+                            dialogContent.setUpdateStatus(
+                                safeThis->cachedUpdateStatusText,
+                                true,
+                                res.manifest.latestVersion);
+                            dialogContent.setFeedbackStatus(
+                                safeThis->cachedUpdateStatusText + ". Click Install Update to download and verify SHA-256.",
+                                false);
+                        }
+                    }
+                    else if (res.ok)
+                    {
+                        safeThis->cachedAvailableUpdate = ApolloUpdates::UpdateManifest {};
+                        safeThis->hasAvailableUpdate = false;
+                        safeThis->cachedUpdateStatusText = "Apollo v"
+                            + juce::String(ApolloUpdates::kCurrentAppVersion)
+                            + " - Up to date";
+
+                        if (safeThis->settingsWindow != nullptr)
+                        {
+                            auto& dialogContent = safeThis->settingsWindow->getContent();
+                            dialogContent.setUpdateStatus(safeThis->cachedUpdateStatusText, false);
+                            dialogContent.setFeedbackStatus("Apollo is up to date.", false);
+                        }
+                    }
+                    else
+                    {
+                        safeThis->cachedAvailableUpdate = ApolloUpdates::UpdateManifest {};
+                        safeThis->hasAvailableUpdate = false;
+                        safeThis->cachedUpdateStatusText = "Update check unavailable (offline)";
+
+                        if (safeThis->settingsWindow != nullptr)
+                        {
+                            auto& dialogContent = safeThis->settingsWindow->getContent();
+                            dialogContent.setUpdateStatus(safeThis->cachedUpdateStatusText, false);
+                            const juce::String errText = res.errorMessage.isNotEmpty()
+                                ? res.errorMessage
+                                : juce::String("Unable to reach Apollo update server.");
+                            dialogContent.setFeedbackStatus("Update check failed: " + errText, true);
+                        }
+                    }
+                });
+            }).detach();
+        };
+        content.onInstallUpdateRequested = [this]() {
+            if (!hasAvailableUpdate)
+            {
+                if (settingsWindow != nullptr)
+                    settingsWindow->getContent().setFeedbackStatus("No verified update is currently available.", true);
+                return;
+            }
+
+            bool expected = false;
+            if (!updateOpInFlight.compare_exchange_strong(expected, true))
+            {
+                if (settingsWindow != nullptr)
+                    settingsWindow->getContent().setFeedbackStatus("Update operation already in progress...", false);
+                return;
+            }
+
+            if (settingsWindow != nullptr)
+                settingsWindow->getContent().setFeedbackStatus("Downloading & verifying update...", false);
+
+            juce::Component::SafePointer<PromptPanel> safeThis(this);
+            ApolloUpdates::UpdateManager updaterCopy = updateManager;
+            const ApolloUpdates::UpdateManifest manifestCopy = cachedAvailableUpdate;
+
+            std::thread([safeThis, updaterCopy = std::move(updaterCopy), manifestCopy]() mutable {
+                const auto res = updaterCopy.downloadAndVerifyInstaller(manifestCopy);
+                if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+                    return;
+
+                juce::MessageManager::callAsync([safeThis, res]() {
+                    if (safeThis == nullptr)
+                        return;
+
+                    safeThis->updateOpInFlight.store(false);
+
+                    if (res.ok && res.installerFile.existsAsFile())
+                    {
+                        const bool launched = res.installerFile.startAsProcess(
+                            ApolloUpdates::UpdateManager::buildUpgradeLaunchArgs());
+                        if (safeThis->settingsWindow != nullptr)
+                        {
+                            if (launched)
+                            {
+                                safeThis->settingsWindow->getContent().setFeedbackStatus(
+                                    "Verified SHA-256! Launching Apollo upgrade installer...",
+                                    false);
+                            }
+                            else
+                            {
+                                safeThis->settingsWindow->getContent().setFeedbackStatus(
+                                    "Verified SHA-256, but failed to launch installer: "
+                                        + res.installerFile.getFullPathName(),
+                                    true);
+                            }
+                        }
+                    }
+                    else if (safeThis->settingsWindow != nullptr)
+                    {
+                        const juce::String errText = res.errorMessage.isNotEmpty()
+                            ? res.errorMessage
+                            : juce::String("Installer download or SHA-256 verification failed.");
+                        safeThis->settingsWindow->getContent().setFeedbackStatus(
+                            "Update download/verification failed: " + errText,
+                            true);
+                    }
+                });
+            }).detach();
+        };
         content.onRefreshRsiModelStatus = refreshRsiModelStatus;
         content.onRefreshRequested = [this, refreshRsiModelStatus]() {
             listeners.call(&PromptPanel::Listener::agentSettingsGetRequested);
@@ -2689,10 +2977,15 @@ void PromptPanel::openAgentSettingsDialog(bool focusProvidersTab)
     if (focusProvidersTab)
         settingsWindow->getContent().selectProvidersTab();
 
+    settingsWindow->getContent().setLicenseState(appState.getLicenseState());
     settingsWindow->getContent().setCommercialPlanState(
         appState.getPlanTier(),
         appState.getSponsorFeedUrl(),
         appState.getEntitlementState().creditsBalanceMicroUsd);
+    settingsWindow->getContent().setUpdateStatus(
+        cachedUpdateStatusText,
+        hasAvailableUpdate,
+        hasAvailableUpdate ? cachedAvailableUpdate.latestVersion : juce::String());
 
     if (lastSettingsJson.isNotEmpty())
         settingsWindow->getContent().updateSettingsJson(lastSettingsJson);
@@ -2728,6 +3021,98 @@ void PromptPanel::openNeuralStemsSettingsDialog()
     openAgentSettingsDialog(true);
     if (settingsWindow != nullptr)
         settingsWindow->getContent().focusNeuralStemsSection();
+}
+
+void PromptPanel::triggerSilentStartupUpdateCheck()
+{
+    if (!juce::JUCEApplicationBase::isStandaloneApp())
+        return;
+
+    bool expected = false;
+    if (!updateOpInFlight.compare_exchange_strong(expected, true))
+        return;
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    ApolloUpdates::UpdateManager updaterCopy = updateManager;
+
+    std::thread([safeThis, updaterCopy = std::move(updaterCopy)]() mutable {
+        const auto res = updaterCopy.checkForUpdates(ApolloUpdates::kCurrentAppVersion);
+        if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+            return;
+
+        juce::MessageManager::callAsync([safeThis, res]() {
+            if (safeThis == nullptr)
+                return;
+
+            safeThis->updateOpInFlight.store(false);
+
+            if (res.ok && res.updateAvailable)
+            {
+                safeThis->cachedAvailableUpdate = res.manifest;
+                safeThis->hasAvailableUpdate = true;
+                safeThis->cachedUpdateStatusText = formatUpdateAvailableStatus(res.manifest);
+
+                if (safeThis->settingsWindow != nullptr)
+                {
+                    safeThis->settingsWindow->getContent().setUpdateStatus(
+                        safeThis->cachedUpdateStatusText,
+                        true,
+                        res.manifest.latestVersion);
+                }
+            }
+            else if (res.ok)
+            {
+                safeThis->cachedAvailableUpdate = ApolloUpdates::UpdateManifest {};
+                safeThis->hasAvailableUpdate = false;
+                safeThis->cachedUpdateStatusText = "Apollo v"
+                    + juce::String(ApolloUpdates::kCurrentAppVersion)
+                    + " - Up to date";
+
+                if (safeThis->settingsWindow != nullptr)
+                    safeThis->settingsWindow->getContent().setUpdateStatus(safeThis->cachedUpdateStatusText, false);
+            }
+        });
+    }).detach();
+}
+
+void PromptPanel::triggerSilentStartupLicenseVerify()
+{
+    if (!juce::JUCEApplicationBase::isStandaloneApp())
+        return;
+
+    if (appState.getLicenseState().licenseKey.isEmpty())
+        return;
+
+    bool expected = false;
+    if (!licenseOpInFlight.compare_exchange_strong(expected, true))
+        return;
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    ApolloMonetization::LicenseManager mgrCopy = appState.getLicenseManager();
+
+    std::thread([safeThis, mgrCopy = std::move(mgrCopy)]() mutable {
+        const auto res = mgrCopy.verifyCachedLicense();
+        if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+            return;
+
+        juce::MessageManager::callAsync([safeThis, res]() {
+            if (safeThis == nullptr)
+                return;
+
+            safeThis->licenseOpInFlight.store(false);
+            safeThis->appState.setLicenseState(res.state);
+
+            if (safeThis->settingsWindow != nullptr)
+            {
+                auto& dialogContent = safeThis->settingsWindow->getContent();
+                dialogContent.setLicenseState(res.state);
+                dialogContent.setCommercialPlanState(
+                    safeThis->appState.getPlanTier(),
+                    safeThis->appState.getSponsorFeedUrl(),
+                    safeThis->appState.getEntitlementState().creditsBalanceMicroUsd);
+            }
+        });
+    }).detach();
 }
 
 //==============================================================================

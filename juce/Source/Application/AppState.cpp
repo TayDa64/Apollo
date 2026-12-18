@@ -108,6 +108,17 @@ void AppState::loadSettings()
             ? savedFeedUrl
             : juce::String();
     }
+
+    cachedLicenseState = licenseManager.loadCachedLicense();
+    if (cachedLicenseState.isEntitled())
+    {
+        cachedPlanTier = cachedLicenseState.planTier;
+    }
+    else if (cachedLicenseState.status == "expired" || cachedLicenseState.status == "revoked")
+    {
+        cachedPlanTier = ApolloMonetization::PlanTier::Free;
+    }
+
     loadSponsorDailyImpressionsFromSettings();
 }
 
@@ -631,8 +642,6 @@ juce::String AppState::getTodayDateKey()
 
 ApolloMonetization::PlanTier AppState::getPlanTier() const
 {
-    if (settings)
-        return ApolloMonetization::planTierFromString(settings->getValue("planTier", ApolloMonetization::planTierToString(cachedPlanTier)));
     return cachedPlanTier;
 }
 
@@ -644,6 +653,12 @@ void AppState::setPlanTier(ApolloMonetization::PlanTier tier)
         settings->setValue("planTier", ApolloMonetization::planTierToString(tier));
         settings->saveIfNeeded();
     }
+}
+
+void AppState::setLicenseState(const ApolloMonetization::LicenseState& state)
+{
+    cachedLicenseState = state;
+    setPlanTier(state.isEntitled() ? state.planTier : ApolloMonetization::PlanTier::Free);
 }
 
 ApolloMonetization::EntitlementState AppState::getEntitlementState() const

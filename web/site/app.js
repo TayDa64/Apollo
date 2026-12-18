@@ -8,13 +8,17 @@
   // Cleanly configurable runtime configuration.
   // Override via window.APOLLO_CONFIG before app.js loads (e.g., to flip
   // apiBaseUrl from Cloudflare Workers default to https://api.likulabs.cloud).
+  const DEFAULT_API_BASE = "https://apollo-license-api.liku408.workers.dev";
+
   const DEFAULT_CONFIG = {
-    apiBaseUrl: "https://apollo-license-api.liku408.workers.dev",
+    apiBaseUrl: DEFAULT_API_BASE,
     customApiBaseUrl: "https://api.likulabs.cloud",
     downloadsBaseUrl: "https://downloads.likulabs.cloud",
-    coreInstallerPath: "/releases/v1.0.0/ApolloSetup-v1.0.0.exe",
+    coreInstallerPath: "/v1/downloads/core",
     coreInstallerFilename: "ApolloSetup-v1.0.0.exe",
-    manifestUrl: "manifest.json",
+    coreDownloadUrl: DEFAULT_API_BASE + "/v1/downloads/core",
+    manifestUrl: DEFAULT_API_BASE + "/v1/manifest",
+    fallbackManifestUrl: "./manifest.json",
     supportEmail: "support@likulabs.cloud",
     plans: {
       apollo_pro_monthly: {
@@ -46,7 +50,18 @@
       ? window.APOLLO_CONFIG
       : {};
 
+  const resolvedApiBase = String(
+    (userConfig && userConfig.apiBaseUrl) || DEFAULT_CONFIG.apiBaseUrl
+  ).replace(/\/+$/, "");
+
   const config = Object.assign({}, DEFAULT_CONFIG, userConfig, {
+    apiBaseUrl: resolvedApiBase,
+    coreDownloadUrl:
+      (userConfig && userConfig.coreDownloadUrl) || resolvedApiBase + "/v1/downloads/core",
+    manifestUrl:
+      (userConfig && userConfig.manifestUrl) || resolvedApiBase + "/v1/manifest",
+    fallbackManifestUrl:
+      (userConfig && userConfig.fallbackManifestUrl) || DEFAULT_CONFIG.fallbackManifestUrl,
     plans: Object.assign({}, DEFAULT_CONFIG.plans, userConfig.plans || {})
   });
 
@@ -64,9 +79,124 @@
     if (manifestCoreUrl && /^https:\/\//i.test(manifestCoreUrl)) {
       return manifestCoreUrl;
     }
-    const base = String(config.downloadsBaseUrl || "").replace(/\/+$/, "");
-    const rel = String(config.coreInstallerPath || "/releases/v1.0.0/ApolloSetup-v1.0.0.exe");
-    return base + (rel.startsWith("/") ? rel : "/" + rel);
+    if (config.coreDownloadUrl && /^https:\/\//i.test(config.coreDownloadUrl)) {
+      return config.coreDownloadUrl;
+    }
+    return apiUrl("/v1/downloads/core");
+  }
+
+  function formatByteSize(bytes, fallbackLabel) {
+    const num = typeof bytes === "number" ? bytes : Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) {
+      return fallbackLabel || "";
+    }
+    const GB = 1024 * 1024 * 1024;
+    const MB = 1024 * 1024;
+    const KB = 1024;
+    if (num >= GB) {
+      return (num / GB).toFixed(1) + " GB";
+    }
+    if (num >= MB) {
+      const mb = num / MB;
+      return (mb >= 100 ? Math.round(mb) : mb.toFixed(1)) + " MB";
+    }
+    if (num >= KB) {
+      return Math.round(num / KB) + " KB";
+    }
+    return Math.round(num) + " B";
+  }
+
+  function formatSha256Display(rawHash) {
+    const clean = typeof rawHash === "string" ? rawHash.trim() : "";
+    if (/^[a-f0-9]{64}$/i.test(clean)) {
+      const lower = clean.toLowerCase();
+      const shortHex = lower.slice(0, 12) + "..." + lower.slice(-8);
+      return {
+        isVerified: true,
+        full: lower,
+        shortHex: shortHex,
+        preview: "SHA-256: " + shortHex
+      };
+    }
+    return {
+      isVerified: false,
+      full: "Pending release build (auto-populated from /v1/manifest)",
+      shortHex: "",
+      preview: "SHA-256 pending release build"
+    };
+  }
+
+  function normalizeManifest(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const bundles = src.bundles && typeof src.bundles === "object" ? src.bundles : {};
+    const coreObj = (src.core && typeof src.core === "object" ? src.core : null) || bundles.core || {};
+    const modelObj =
+      (src.model_pack && typeof src.model_pack === "object" ? src.model_pack : null) ||
+      bundles.offline_models ||
+      {};
+
+    const version = String(
+      src.latest_version || src.version || coreObj.version || "1.0.0"
+    ).replace(/^v/i, "");
+
+    const coreBytes =
+      Number(coreObj.size_bytes) > 0
+        ? Number(coreObj.size_bytes)
+        : Number(src.size_bytes) > 0
+          ? Number(src.size_bytes)
+          : 0;
+    const coreEstimatedMb =
+      Number(coreObj.estimated_size_mb) > 0 ? Number(coreObj.estimated_size_mb) : 350;
+    const coreInstalledMb =
+      Number(coreObj.installed_size_mb) > 0 ? Number(coreObj.installed_size_mb) : 950;
+    const coreFallbackDisplay =
+      coreObj.size_display || "~" + coreEstimatedMb + " MB";
+    const coreInstalledDisplay =
+      coreObj.installed_size_display || "~" + coreInstalledMb + " MB";
+    const coreSha = formatSha256Display(coreObj.sha256 || src.sha256 || "");
+
+    const modelBytes = Number(modelObj.size_bytes) > 0 ? Number(modelObj.size_bytes) : 0;
+    const modelEstimatedGb =
+      Number(modelObj.estimated_size_gb) > 0 ? Number(modelObj.estimated_size_gb) : 12.7;
+    const modelFallbackDisplay =
+      modelObj.size_display || "~" + modelEstimatedGb + " GB";
+    const modelSha = formatSha256Display(modelObj.sha256 || "");
+
+    return {
+      version: version,
+      core: {
+        filename: coreObj.filename || config.coreInstallerFilename || "ApolloSetup-v1.0.0.exe",
+        downloadUrl: coreDownloadUrl(coreObj.download_url || coreObj.url || src.download_url || null),
+        sizeBytes: coreBytes,
+        estimatedSizeMb: coreEstimatedMb,
+        installedSizeMb: coreInstalledMb,
+        sizeDisplay: formatByteSize(coreBytes, coreFallbackDisplay),
+        installedSizeDisplay: coreInstalledDisplay,
+        sha256: coreSha.isVerified ? coreSha.full : "",
+        sha256Display: coreSha
+      },
+      modelPack: {
+        filename: modelObj.filename || "Apollo-Offline-Models-v1.0.0.zip",
+        downloadUrl:
+          (modelObj.download_url && /^https:\/\//i.test(modelObj.download_url)
+            ? modelObj.download_url
+            : apiUrl("/v1/downloads/model-pack")),
+        sizeBytes: modelBytes,
+        estimatedSizeGb: modelEstimatedGb,
+        sizeDisplay: formatByteSize(modelBytes, modelFallbackDisplay),
+        sha256: modelSha.isVerified ? modelSha.full : "",
+        sha256Display: modelSha
+      }
+    };
+  }
+
+  if (typeof window !== "undefined") {
+    window.APOLLO_MANIFEST_HELPERS = {
+      coreDownloadUrl: coreDownloadUrl,
+      formatByteSize: formatByteSize,
+      formatSha256Display: formatSha256Display,
+      normalizeManifest: normalizeManifest
+    };
   }
 
   function isSafeRedirectUrl(rawUrl) {
@@ -313,50 +443,132 @@
 
   /* ------------------------------------------------------------------------
      5. Release Manifest Hydration & Copy Helpers
+        Fetches ${apiBaseUrl}/v1/manifest with graceful fallback to ./manifest.json
      ------------------------------------------------------------------------ */
+  async function fetchManifestWithFallback() {
+    const candidates = [config.manifestUrl];
+    if (config.fallbackManifestUrl && config.fallbackManifestUrl !== config.manifestUrl) {
+      candidates.push(config.fallbackManifestUrl);
+    }
+
+    for (let i = 0; i < candidates.length; i++) {
+      const url = candidates[i];
+      if (!url) continue;
+      try {
+        const res = await fetch(url, { headers: { Accept: "application/json" } });
+        if (!res.ok) continue;
+        const manifest = await res.json();
+        if (manifest && typeof manifest === "object") {
+          return {
+            manifest: manifest,
+            sourceUrl: url,
+            isFallback: i > 0
+          };
+        }
+      } catch (_err) {
+        // Fall through to next manifest candidate
+      }
+    }
+    return null;
+  }
+
   async function initReleaseManifest() {
     const coreLinks = document.querySelectorAll("[data-core-download]");
     const versionEls = document.querySelectorAll("[data-release-version]");
-    const coreHashEl = document.querySelector("[data-core-sha256]");
-    const coreFilenameEl = document.querySelector("[data-core-filename]");
-    const hashCmdEl = document.querySelector("[data-hash-cmd]");
+    const coreHashEls = document.querySelectorAll("[data-core-sha256]");
+    const coreHashPreviewEls = document.querySelectorAll("[data-core-sha256-preview]");
+    const coreFilenameEls = document.querySelectorAll("[data-core-filename]");
+    const coreSizeEls = document.querySelectorAll("[data-core-size]");
+    const coreInstalledSizeEls = document.querySelectorAll("[data-core-installed-size]");
+    const hashCmdEls = document.querySelectorAll("[data-hash-cmd]");
+    const modelFilenameEls = document.querySelectorAll("[data-model-pack-filename]");
+    const modelSizeEls = document.querySelectorAll("[data-model-pack-size]");
+    const modelHashEls = document.querySelectorAll("[data-model-pack-sha256]");
+    const modelHashPreviewEls = document.querySelectorAll("[data-model-pack-sha256-preview]");
+    const manifestLinks = document.querySelectorAll("[data-manifest-link]");
+    const manifestStatusEls = document.querySelectorAll("[data-manifest-status]");
 
     // Set default hrefs immediately so links work even if manifest fetch fails offline
-    const fallbackUrl = coreDownloadUrl(null);
+    const defaultCoreUrl = coreDownloadUrl(null);
     coreLinks.forEach(function (link) {
-      link.setAttribute("href", fallbackUrl);
+      link.setAttribute("href", defaultCoreUrl);
     });
 
-    try {
-      const res = await fetch(config.manifestUrl, { headers: { Accept: "application/json" } });
-      if (!res.ok) return;
-      const manifest = await res.json();
-      const core = manifest && manifest.bundles ? manifest.bundles.core : null;
+    const fetched = await fetchManifestWithFallback();
+    if (!fetched) return;
 
-      if (manifest && manifest.version) {
-        versionEls.forEach(function (el) {
-          el.textContent = "v" + manifest.version;
-        });
-      }
+    const normalized = normalizeManifest(fetched.manifest);
 
-      if (core) {
-        const resolvedUrl = coreDownloadUrl(core.url);
-        coreLinks.forEach(function (link) {
-          link.setAttribute("href", resolvedUrl);
-        });
-        if (coreFilenameEl && core.filename) {
-          coreFilenameEl.textContent = core.filename;
-        }
-        if (coreHashEl && core.sha256) {
-          coreHashEl.textContent = core.sha256;
-        }
-        if (hashCmdEl && core.filename) {
-          hashCmdEl.textContent = "Get-FileHash .\\" + core.filename + " -Algorithm SHA256";
-        }
+    versionEls.forEach(function (el) {
+      el.textContent = "v" + normalized.version;
+    });
+
+    coreLinks.forEach(function (link) {
+      link.setAttribute("href", normalized.core.downloadUrl);
+    });
+
+    coreFilenameEls.forEach(function (el) {
+      el.textContent = normalized.core.filename;
+    });
+
+    coreSizeEls.forEach(function (el) {
+      el.textContent = normalized.core.sizeDisplay;
+    });
+
+    coreInstalledSizeEls.forEach(function (el) {
+      el.textContent = normalized.core.installedSizeDisplay;
+    });
+
+    coreHashEls.forEach(function (el) {
+      el.textContent = normalized.core.sha256Display.full;
+      el.setAttribute("data-sha256-state", normalized.core.sha256Display.isVerified ? "verified" : "pending");
+    });
+
+    coreHashPreviewEls.forEach(function (el) {
+      el.textContent = normalized.core.sha256Display.preview;
+      if (normalized.core.sha256Display.isVerified) {
+        el.setAttribute("title", normalized.core.sha256Display.full);
       }
-    } catch (_err) {
-      // Static fallbacks remain intact
+    });
+
+    hashCmdEls.forEach(function (el) {
+      el.textContent = "Get-FileHash .\\" + normalized.core.filename + " -Algorithm SHA256";
+    });
+
+    modelFilenameEls.forEach(function (el) {
+      el.textContent = normalized.modelPack.filename;
+    });
+
+    modelSizeEls.forEach(function (el) {
+      el.textContent = normalized.modelPack.sizeDisplay;
+    });
+
+    modelHashEls.forEach(function (el) {
+      el.textContent = normalized.modelPack.sha256Display.full;
+      el.setAttribute(
+        "data-sha256-state",
+        normalized.modelPack.sha256Display.isVerified ? "verified" : "pending"
+      );
+    });
+
+    modelHashPreviewEls.forEach(function (el) {
+      el.textContent = normalized.modelPack.sha256Display.preview;
+      if (normalized.modelPack.sha256Display.isVerified) {
+        el.setAttribute("title", normalized.modelPack.sha256Display.full);
+      }
+    });
+
+    if (!fetched.isFallback && /^https:\/\//i.test(fetched.sourceUrl)) {
+      manifestLinks.forEach(function (link) {
+        link.setAttribute("href", fetched.sourceUrl);
+      });
     }
+
+    manifestStatusEls.forEach(function (el) {
+      el.textContent = fetched.isFallback
+        ? "Local manifest.json fallback"
+        : "Live /v1/manifest synced";
+    });
   }
 
   function initCopyButtons() {
@@ -542,14 +754,14 @@
             } else {
               setFeedback(
                 portalFeedbackEl,
-                "License verified against Bundle 2 manifest! Copy the resumable curl.exe command below (or use Apollo Desktop -> Settings) to download the 8.3 GB pack.",
+                "License verified against Bundle 2 manifest! Copy the resumable curl.exe command below (or use Apollo Desktop -> Settings) to download the ~12.7 GB pack.",
                 "ok"
               );
             }
           } else {
             setFeedback(
               portalFeedbackEl,
-              "Model Pack endpoint is live! For reliable 8.3 GB resumable downloads, run the curl.exe command below or trigger download inside Apollo Desktop.",
+              "Model Pack endpoint is live! For reliable ~12.7 GB resumable downloads, run the curl.exe command below or trigger download inside Apollo Desktop.",
               "ok"
             );
           }

@@ -1057,6 +1057,168 @@ pre,
 }
 
 /* ==========================================================================
+   System Requirements & Transparent File Size Disclosure (#requirements)
+   ========================================================================== */
+
+.sysreq-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+  align-items: stretch;
+}
+
+.sysreq-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 26px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+}
+
+.sysreq-card-core {
+  border-top: 3px solid var(--accent-emerald);
+}
+
+.sysreq-card-pro {
+  border-top: 3px solid var(--accent-amber);
+}
+
+.sysreq-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sysreq-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.28rem;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.sysreq-subtitle {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+
+.sysreq-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sysreq-metric {
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sysreq-metric-label {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.sysreq-metric-value {
+  font-family: var(--font-display);
+  font-size: 1.4rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.sysreq-metric-value-emerald {
+  color: #6EE7B7;
+}
+
+.sysreq-metric-value-amber {
+  color: #FDE68A;
+}
+
+.sysreq-metric-note {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.sysreq-metric-note code {
+  font-size: 0.74rem;
+  color: var(--accent-cyan);
+}
+
+.sysreq-list {
+  margin: 0;
+  padding: 0;
+  display: grid;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.sysreq-row {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px solid rgba(37, 43, 59, 0.75);
+  align-items: start;
+}
+
+.sysreq-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.sysreq-row dt {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding-top: 2px;
+}
+
+.sysreq-row dd {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.sysreq-row dd strong {
+  color: var(--text-primary);
+}
+
+.sysreq-row dd code {
+  font-size: 0.82rem;
+  color: var(--accent-cyan);
+}
+
+.sysreq-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+/* ==========================================================================
    Download & Verification Section
    ========================================================================== */
 
@@ -1094,6 +1256,12 @@ pre,
   word-break: break-all;
 }
 
+.callout-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
 .callout-panel {
   padding: 18px 20px;
   border-radius: var(--radius-md);
@@ -1101,6 +1269,19 @@ pre,
   border: 1px solid var(--border-hairline);
   border-left: 3px solid var(--accent-cyan);
   display: grid;
+  gap: 8px;
+  align-content: start;
+}
+
+.callout-panel-emerald {
+  border-left-color: var(--accent-emerald);
+}
+
+.callout-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -1397,6 +1578,10 @@ pre,
    ========================================================================== */
 
 @media (max-width: 1024px) {
+  .nav-links {
+    gap: 18px;
+  }
+
   .hero-inner {
     grid-template-columns: 1fr;
   }
@@ -1405,6 +1590,11 @@ pre,
   .pricing-primary-grid,
   .steps-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sysreq-grid,
+  .callout-grid {
+    grid-template-columns: 1fr;
   }
 
   .doc-grid {
@@ -1450,11 +1640,19 @@ pre,
   .feature-grid,
   .pricing-primary-grid,
   .pricing-secondary-grid,
+  .sysreq-grid,
+  .sysreq-metrics,
   .download-grid,
+  .callout-grid,
   .faq-grid,
   .steps-grid,
   .meta-stat-grid {
     grid-template-columns: 1fr;
+  }
+
+  .sysreq-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
   }
 
   .rack-lower {

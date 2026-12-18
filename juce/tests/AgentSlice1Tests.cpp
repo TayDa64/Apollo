@@ -24,6 +24,7 @@
 #include "Application/AppState.h"
 #include "Application/LicenseManager.h"
 #include "Application/SponsorFeedTypes.h"
+#include "Application/UpdateManager.h"
 #include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
 #include "Audio/HostedPluginInstrument.h"
@@ -10863,6 +10864,372 @@ void testG23C_A1_LicenseActivationOfflineGraceUiAndStandalonePaths()
 
     std::cout << "[PASS] Slice 23C G23C-A1 passed!" << std::endl;
 }
+
+//==============================================================================
+// G23E-A1: In-App SHA-256 Auto-Updater, Settings Update UI & AppState License Gate
+//==============================================================================
+void testG23E_A1_AutoUpdaterSha256SettingsUiAndAppStateLicense()
+{
+    std::cout << "[TEST] Slice 23E G23E-A1: SemVer, Manifest Parsing, SHA-256 Download Verification, Update UI & AppState License..." << std::endl;
+
+    using namespace ApolloUpdates;
+
+    // 1. SemVer parsing & comparison
+    {
+        const SemVer v101 = parseSemVer("1.0.1");
+        EXPECT(v101.valid == true);
+        EXPECT(v101.major == 1 && v101.minor == 0 && v101.patch == 1);
+
+        const SemVer v120 = parseSemVer("v1.2.0");
+        EXPECT(v120.valid == true);
+        EXPECT(v120.major == 1 && v120.minor == 2 && v120.patch == 0);
+
+        const SemVer vBeta = parseSemVer("1.2.3-beta");
+        EXPECT(vBeta.valid == true);
+        EXPECT(vBeta.major == 1 && vBeta.minor == 2 && vBeta.patch == 3);
+
+        EXPECT(parseSemVer("").valid == false);
+        EXPECT(parseSemVer("1.2").valid == false);
+        EXPECT(parseSemVer("invalid").valid == false);
+
+        EXPECT(compareSemVer("1.0.1", "1.0.0") > 0);
+        EXPECT(compareSemVer("v1.2.0", "1.1.9") > 0);
+        EXPECT(compareSemVer("1.0.0", "1.0.0") == 0);
+        EXPECT(compareSemVer("0.9.9", "1.0.0") < 0);
+    }
+
+    // 2. Manifest JSON parsing: exact nested Worker /v1/manifest payload, nested-only core payload, and flat payload
+    {
+        const juce::String kValidSha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        // 2a. Exact nested Worker /v1/manifest payload (normalized top-level + core + model_pack)
+        const juce::String workerPayload = R"json({
+            "schema_version": 1,
+            "latest_version": "1.0.1",
+            "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+            "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "size_bytes": 367001600,
+            "release_notes": "Apollo v1.0.1 Holiday Launch Patch",
+            "released_at": "2026-12-20T00:00:00Z",
+            "core": {
+                "version": "1.0.1",
+                "filename": "ApolloSetup-v1.0.1.exe",
+                "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+                "estimated_size_mb": 350,
+                "installed_size_mb": 950,
+                "size_bytes": 367001600,
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "min_os": "Windows 10 (21H2+) / Windows 11 64-bit"
+            },
+            "model_pack": {
+                "version": "1.0.1",
+                "filename": "Apollo-Offline-Models-v1.0.1.zip",
+                "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/model-pack",
+                "estimated_size_gb": 12.7,
+                "size_bytes": 0,
+                "sha256": "PENDING_MODEL_PACK_BUILD",
+                "requires_license": true
+            }
+        })json";
+
+        const UpdateManifest workerManifest = UpdateManager::parseManifestJson(workerPayload);
+        EXPECT(workerManifest.valid == true);
+        EXPECT(workerManifest.latestVersion == "1.0.1");
+        EXPECT(workerManifest.downloadUrl == "https://apollo-license-api.liku408.workers.dev/v1/downloads/core");
+        EXPECT(workerManifest.sha256 == kValidSha);
+        EXPECT(workerManifest.sizeBytes == 367001600LL);
+        EXPECT(workerManifest.releaseNotes == "Apollo v1.0.1 Holiday Launch Patch");
+        EXPECT(workerManifest.releasedAt == "2026-12-20T00:00:00Z");
+        EXPECT(workerManifest.minOs == "Windows 10 (21H2+) / Windows 11 64-bit");
+
+        // 2b. Nested-only core payload (no top-level latest_version/download_url/sha256/size_bytes)
+        const juce::String nestedOnlyPayload = R"json({
+            "schema_version": 1,
+            "core": {
+                "version": "1.1.0",
+                "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "size_bytes": 380000000,
+                "release_notes": "Nested core release notes",
+                "min_os": "Windows 10 (21H2+)"
+            }
+        })json";
+
+        const UpdateManifest nestedOnlyManifest = UpdateManager::parseManifestJson(nestedOnlyPayload);
+        EXPECT(nestedOnlyManifest.valid == true);
+        EXPECT(nestedOnlyManifest.latestVersion == "1.1.0");
+        EXPECT(nestedOnlyManifest.downloadUrl == "https://apollo-license-api.liku408.workers.dev/v1/downloads/core");
+        EXPECT(nestedOnlyManifest.sha256 == kValidSha);
+        EXPECT(nestedOnlyManifest.sizeBytes == 380000000LL);
+        EXPECT(nestedOnlyManifest.releaseNotes == "Nested core release notes");
+        EXPECT(nestedOnlyManifest.minOs == "Windows 10 (21H2+)");
+
+        // 2c. Flat payload
+        const juce::String flatPayload = R"json({
+            "latest_version": "1.2.0",
+            "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+            "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "size_bytes": 412345678,
+            "release_notes": "Flat manifest release",
+            "released_at": "2026-12-25T12:00:00Z",
+            "min_os": "Windows 11 64-bit"
+        })json";
+
+        const UpdateManifest flatManifest = UpdateManager::parseManifestJson(flatPayload);
+        EXPECT(flatManifest.valid == true);
+        EXPECT(flatManifest.latestVersion == "1.2.0");
+        EXPECT(flatManifest.downloadUrl == "https://apollo-license-api.liku408.workers.dev/v1/downloads/core");
+        EXPECT(flatManifest.sha256 == kValidSha);
+        EXPECT(flatManifest.sizeBytes == 412345678LL);
+        EXPECT(flatManifest.releaseNotes == "Flat manifest release");
+        EXPECT(flatManifest.releasedAt == "2026-12-25T12:00:00Z");
+        EXPECT(flatManifest.minOs == "Windows 11 64-bit");
+    }
+
+    // 3. UpdateManager::checkForUpdates() via mock HttpGetFn (newer, equal, offline/error)
+    {
+        UpdateManager mgr;
+        mgr.setManifestUrl("https://apollo-license-api.liku408.workers.dev/v1/manifest");
+
+        // Newer version -> ok == true, updateAvailable == true
+        mgr.setHttpGetForTesting([](const juce::String&) -> UpdateManager::HttpGetResponse {
+            UpdateManager::HttpGetResponse resp;
+            resp.statusCode = 200;
+            resp.body = R"json({
+                "latest_version": "1.0.1",
+                "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "size_bytes": 367001600,
+                "release_notes": "Bug fixes"
+            })json";
+            return resp;
+        });
+
+        const UpdateCheckResult newerRes = mgr.checkForUpdates("1.0.0");
+        EXPECT(newerRes.ok == true);
+        EXPECT(newerRes.updateAvailable == true);
+        EXPECT(newerRes.currentVersion == "1.0.0");
+        EXPECT(newerRes.manifest.latestVersion == "1.0.1");
+
+        // Equal version -> ok == true, updateAvailable == false
+        mgr.setHttpGetForTesting([](const juce::String&) -> UpdateManager::HttpGetResponse {
+            UpdateManager::HttpGetResponse resp;
+            resp.statusCode = 200;
+            resp.body = R"json({
+                "latest_version": "1.0.0",
+                "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "size_bytes": 367001600
+            })json";
+            return resp;
+        });
+
+        const UpdateCheckResult equalRes = mgr.checkForUpdates("1.0.0");
+        EXPECT(equalRes.ok == true);
+        EXPECT(equalRes.updateAvailable == false);
+
+        // Offline / network error -> ok == false
+        mgr.setHttpGetForTesting([](const juce::String&) -> UpdateManager::HttpGetResponse {
+            UpdateManager::HttpGetResponse resp;
+            resp.statusCode = 0;
+            resp.error = "Unable to connect to Apollo Update Server (offline).";
+            return resp;
+        });
+
+        const UpdateCheckResult offlineRes = mgr.checkForUpdates("1.0.0");
+        EXPECT(offlineRes.ok == false);
+        EXPECT(offlineRes.updateAvailable == false);
+        EXPECT(offlineRes.errorMessage.isNotEmpty());
+    }
+
+    // 4. UpdateManager::downloadAndVerifyInstaller() via mock HttpDownloadFn into temp dir
+    {
+        auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("apollo_g23e_upd_" + juce::Uuid().toString().substring(0, 8));
+        EXPECT(tmpDir.createDirectory().wasOk());
+
+        // Official FIPS 180-4 SHA-256 test vector for ASCII "abc" (3 bytes)
+        const juce::String kSha256Abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        // 4a. Matching SHA-256 + matching sizeBytes -> ok == true, file exists, computedSha256 matches
+        {
+            UpdateManager mgr;
+            int downloadCalls = 0;
+            mgr.setHttpDownloadForTesting([&](const juce::String&, const juce::File& dest, juce::String&) -> bool {
+                ++downloadCalls;
+                return dest.replaceWithData("abc", 3);
+            });
+
+            UpdateManifest m;
+            m.latestVersion = "1.0.1";
+            m.downloadUrl = "https://apollo-license-api.liku408.workers.dev/v1/downloads/core";
+            m.sha256 = kSha256Abc;
+            m.sizeBytes = 3;
+            m.valid = true;
+
+            const UpdateDownloadResult okRes = mgr.downloadAndVerifyInstaller(m, tmpDir);
+            EXPECT(downloadCalls == 1);
+            EXPECT(okRes.ok == true);
+            EXPECT(okRes.installerFile.existsAsFile() == true);
+            EXPECT(okRes.computedSha256 == kSha256Abc);
+            EXPECT(okRes.errorMessage.isEmpty());
+            okRes.installerFile.deleteFile();
+        }
+
+        // 4b. Tampered / mismatched SHA-256 -> ok == false AND corrupted file automatically deleted
+        {
+            UpdateManager mgr;
+            int downloadCalls = 0;
+            juce::File writtenPath;
+            mgr.setHttpDownloadForTesting([&](const juce::String&, const juce::File& dest, juce::String&) -> bool {
+                ++downloadCalls;
+                writtenPath = dest;
+                return dest.replaceWithData("abd", 3);
+            });
+
+            UpdateManifest m;
+            m.latestVersion = "1.0.2";
+            m.downloadUrl = "https://apollo-license-api.liku408.workers.dev/v1/downloads/core";
+            m.sha256 = kSha256Abc;
+            m.sizeBytes = 3;
+            m.valid = true;
+
+            const UpdateDownloadResult badShaRes = mgr.downloadAndVerifyInstaller(m, tmpDir);
+            EXPECT(downloadCalls == 1);
+            EXPECT(badShaRes.ok == false);
+            EXPECT(!badShaRes.installerFile.existsAsFile());
+            EXPECT(writtenPath != juce::File());
+            EXPECT(!writtenPath.existsAsFile());
+            EXPECT(badShaRes.errorMessage.containsIgnoreCase("mismatch"));
+        }
+
+        // 4c. Placeholder "PENDING_RELEASE_BUILD" SHA-256 -> ok == false (refused BEFORE download!)
+        {
+            UpdateManager mgr;
+            int downloadCalls = 0;
+            mgr.setHttpDownloadForTesting([&](const juce::String&, const juce::File& dest, juce::String&) -> bool {
+                ++downloadCalls;
+                return dest.replaceWithData("abc", 3);
+            });
+
+            UpdateManifest m;
+            m.latestVersion = "1.0.3";
+            m.downloadUrl = "https://apollo-license-api.liku408.workers.dev/v1/downloads/core";
+            m.sha256 = "PENDING_RELEASE_BUILD";
+            m.sizeBytes = 3;
+            m.valid = true;
+
+            const UpdateDownloadResult pendingRes = mgr.downloadAndVerifyInstaller(m, tmpDir);
+            EXPECT(pendingRes.ok == false);
+            EXPECT(downloadCalls == 0);
+            EXPECT(!pendingRes.installerFile.existsAsFile());
+        }
+
+        // 4d. Non-HTTPS URL ("http://evil.example.com/setup.exe") -> ok == false (refused BEFORE download!)
+        {
+            UpdateManager mgr;
+            int downloadCalls = 0;
+            mgr.setHttpDownloadForTesting([&](const juce::String&, const juce::File& dest, juce::String&) -> bool {
+                ++downloadCalls;
+                return dest.replaceWithData("abc", 3);
+            });
+
+            UpdateManifest m;
+            m.latestVersion = "1.0.4";
+            m.downloadUrl = "http://evil.example.com/setup.exe";
+            m.sha256 = kSha256Abc;
+            m.sizeBytes = 3;
+            m.valid = false;
+
+            const UpdateDownloadResult evilUrlRes = mgr.downloadAndVerifyInstaller(m, tmpDir);
+            EXPECT(evilUrlRes.ok == false);
+            EXPECT(downloadCalls == 0);
+            EXPECT(!evilUrlRes.installerFile.existsAsFile());
+        }
+
+        tmpDir.deleteRecursively();
+    }
+
+    // 5. UpdateManager::buildUpgradeLaunchArgs() contains /CLOSEAPPLICATIONS
+    {
+        const juce::String args = UpdateManager::buildUpgradeLaunchArgs();
+        EXPECT(args.contains("/CLOSEAPPLICATIONS"));
+    }
+
+    // 6. AgentSettingsContent Update UI + feedback banner + 680x560 viewport height zero-regression
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(680, 560);
+        settingsUi.selectProvidersTab();
+        settingsUi.resized();
+
+        EXPECT(settingsUi.getUpdateStatusTextForTest() == "Apollo v1.0.0 - Up to date");
+        EXPECT(settingsUi.isInstallUpdateEnabledForTest() == false);
+
+        int checkCalls = 0;
+        int installCalls = 0;
+        settingsUi.onCheckForUpdatesRequested = [&]() { ++checkCalls; };
+        settingsUi.onInstallUpdateRequested = [&]() { ++installCalls; };
+
+        settingsUi.triggerCheckForUpdatesForTesting();
+        EXPECT(checkCalls == 1);
+
+        // Disabled Install Update button ignores trigger until updateAvailable == true
+        settingsUi.triggerInstallUpdateForTesting();
+        EXPECT(installCalls == 0);
+
+        settingsUi.setUpdateStatus("Update v1.0.1 available (350 MB)", true, "1.0.1");
+        EXPECT(settingsUi.getUpdateStatusTextForTest() == "Update v1.0.1 available (350 MB)");
+        EXPECT(settingsUi.isInstallUpdateEnabledForTest() == true);
+
+        settingsUi.triggerInstallUpdateForTesting();
+        EXPECT(installCalls == 1);
+
+        settingsUi.setFeedbackStatus("Update v1.0.1 verified via SHA-256.", false);
+        EXPECT(settingsUi.getFeedbackBannerText() == "Update v1.0.1 verified via SHA-256.");
+        settingsUi.setFeedbackStatus("Update check failed: offline.", true);
+        EXPECT(settingsUi.getFeedbackBannerText() == "Update check failed: offline.");
+
+        const int viewportHeight680 = settingsUi.getProvidersViewportHeightForTest();
+        std::cout << "  [INFO] G23E-A1 Providers viewport height @ 680x560 = " << viewportHeight680 << " px" << std::endl;
+        EXPECT(viewportHeight680 == 471);
+        EXPECT(viewportHeight680 >= 450);
+    }
+
+    // 7. AppState::setLicenseState toggles getPlanTier() & shouldShowGenerationSponsors()
+    {
+        AppState appState;
+        const auto origTier = appState.getPlanTier();
+
+        const int64_t nowSec = static_cast<int64_t>(juce::Time::currentTimeMillis() / 1000);
+        ApolloMonetization::LicenseState proState;
+        proState.licenseKey = "APOLLO-PRO-2345-6789-ABCD";
+        proState.planTier = ApolloMonetization::PlanTier::Pro;
+        proState.billingType = "annual";
+        proState.activeDevices = 1;
+        proState.maxDevices = 3;
+        proState.issuedAtEpochSec = nowSec;
+        proState.lastVerifiedEpochSec = nowSec;
+        proState.offlineGraceUntilEpochSec = nowSec + ApolloMonetization::kDefaultOfflineGraceSeconds;
+        proState.status = "active";
+
+        appState.setLicenseState(proState);
+        EXPECT(appState.getPlanTier() == ApolloMonetization::PlanTier::Pro);
+        EXPECT(appState.shouldShowGenerationSponsors() == false);
+
+        ApolloMonetization::LicenseState freeDeactivated;
+        freeDeactivated.planTier = ApolloMonetization::PlanTier::Free;
+        freeDeactivated.status = "inactive";
+
+        appState.setLicenseState(freeDeactivated);
+        EXPECT(appState.getPlanTier() == ApolloMonetization::PlanTier::Free);
+        EXPECT(appState.shouldShowGenerationSponsors() == true);
+
+        appState.setPlanTier(origTier);
+    }
+
+    std::cout << "[PASS] Slice 23E G23E-A1 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -10976,6 +11343,8 @@ int main()
     testG22_4_A2_LiveLocalGpuStemPollingAndTruthfulWarningsGate();
     resetStore();
     testG23C_A1_LicenseActivationOfflineGraceUiAndStandalonePaths();
+    resetStore();
+    testG23E_A1_AutoUpdaterSha256SettingsUiAndAppStateLicense();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

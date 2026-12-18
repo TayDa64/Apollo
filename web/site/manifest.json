@@ -4,38 +4,89 @@
   "publisher": "LikuLabs",
   "support_email": "support@likulabs.cloud",
   "version": "1.0.0",
+  "latest_version": "1.0.0",
   "channel": "stable",
   "released_at": "2026-12-17T00:00:00Z",
   "platform": "windows-x64",
-  "minimum_os": "Windows 10 (64-bit) or Windows 11 (64-bit)",
+  "minimum_os": "Windows 10 (21H2+) or Windows 11 (64-bit)",
   "downloads_base_url": "https://downloads.likulabs.cloud",
   "api_base_url": "https://apollo-license-api.liku408.workers.dev",
+  "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+  "sha256": "PENDING_RELEASE_BUILD_SHA256_UPDATED_BY_BUILD_WINDOWS_INSTALLER_PS1",
+  "size_bytes": 0,
+  "release_notes": "Apollo v1.0.0 Holiday Launch Release — Native Windows DAW, 16-Pad MPC Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP Producer Agent, and On-Device ACE-Step Neural Stems.",
   "sponsor_feed_url": "https://likulabs-apollo.pages.dev/assets/sponsor_feed_v1.json",
+  "core": {
+    "version": "1.0.0",
+    "filename": "ApolloSetup-v1.0.0.exe",
+    "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+    "estimated_size_mb": 350,
+    "installed_size_mb": 950,
+    "size_bytes": 0,
+    "sha256": "PENDING_RELEASE_BUILD_SHA256_UPDATED_BY_BUILD_WINDOWS_INSTALLER_PS1",
+    "min_os": "Windows 10 (21H2+) or Windows 11 (64-bit)"
+  },
+  "model_pack": {
+    "version": "1.0.0",
+    "filename": "Apollo-Offline-Models-v1.0.0.zip",
+    "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/model-pack",
+    "estimated_size_gb": 12.7,
+    "recommended_disk_gb": 20,
+    "size_bytes": 0,
+    "sha256": "PENDING_MODEL_PACK_SHA256_UPDATED_BY_BUILD_MODEL_PACK_PS1",
+    "requires_license": true
+  },
   "bundles": {
     "core": {
       "id": "apollo_core",
       "name": "Apollo Core (Bundle 1)",
       "filename": "ApolloSetup-v1.0.0.exe",
-      "url": "https://downloads.likulabs.cloud/releases/v1.0.0/ApolloSetup-v1.0.0.exe",
-      "size_bytes": 367001600,
+      "url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+      "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+      "api_endpoint": "/v1/downloads/core",
+      "size_bytes": 0,
+      "estimated_size_mb": 350,
+      "installed_size_mb": 950,
       "size_display": "~350 MB",
+      "installed_size_display": "~950 MB",
       "sha256": "PENDING_RELEASE_BUILD_SHA256_UPDATED_BY_BUILD_WINDOWS_INSTALLER_PS1",
       "requires_license": false,
-      "signature_note": "Verify SHA-256 checksum prior to launch. Code-signing certificate provisioning in progress."
+      "auto_updater": "SHA-256 verified in-app updater via /v1/manifest",
+      "system_requirements": {
+        "os": "Windows 10 (21H2+) or Windows 11 (64-bit)",
+        "cpu": "4-core x64 processor (Intel Core i5 / AMD Ryzen 5 or newer)",
+        "ram_min_gb": 8,
+        "ram_recommended_gb": 16,
+        "gpu": "Not required (integrated or discrete graphics; ACP CLI or BYOK for Producer Agent)",
+        "audio": "Built-in Windows WASAPI or ASIO audio interface"
+      },
+      "signature_note": "Verify SHA-256 checksum prior to launch. In-app auto-updater verifies SHA-256 automatically."
     },
     "offline_models": {
       "id": "apollo_offline_models",
       "name": "Offline AI Model Pack (Bundle 2)",
       "filename": "Apollo-Offline-Models-v1.0.0.zip",
+      "url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/model-pack",
+      "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/model-pack",
       "api_endpoint": "/v1/downloads/model-pack",
-      "size_bytes": 8912057139,
-      "size_display": "8.3 GB",
+      "size_bytes": 0,
+      "estimated_size_gb": 12.7,
+      "recommended_disk_gb": 20,
+      "size_display": "~12.7 GB",
       "sha256": "PENDING_MODEL_PACK_SHA256_UPDATED_BY_BUILD_MODEL_PACK_PS1",
       "requires_license": true,
       "resumable_range": true,
+      "system_requirements": {
+        "free_disk": "20 GB SSD (NVMe/SATA)",
+        "ram_min_gb": 16,
+        "ram_recommended_gb": 32,
+        "gpu_min": "NVIDIA RTX GPU with 8 GB VRAM minimum (CUDA 12.x drivers)",
+        "gpu_recommended": "NVIDIA RTX 3080 (10-12+ GB VRAM) recommended (CUDA 12.x drivers)",
+        "offline_grace_days": 30
+      },
       "contents": [
-        "Gemma 4 Local Producer Agent (GGUF quantized weights + llama.cpp runtime)",
-        "ACE-Step v1 On-Device Neural Stem Engine weights"
+        "ACE-Step v1 On-Device Neural Stem Engine weights (~7.9 GB)",
+        "Gemma 4 Local Producer Agent (GGUF quantized weights + llama.cpp runtime, ~5.1 GB)"
       ]
     },
     "developer_sdk": {

@@ -15,6 +15,7 @@
 #include <juce_data_structures/juce_data_structures.h>
 #include "../Project/ProjectState.h"
 #include "SponsorFeedTypes.h"
+#include "LicenseManager.h"
 #include <map>
 
 //==============================================================================
@@ -189,6 +190,12 @@ public:
     int incrementSponsorDailyImpressionCount(const juce::String& slotId);
     void resetSponsorDailyImpressions();
 
+    // Desktop License Manager & Cached Entitlement State (Slice 23E)
+    ApolloMonetization::LicenseManager& getLicenseManager() noexcept { return licenseManager; }
+    const ApolloMonetization::LicenseManager& getLicenseManager() const noexcept { return licenseManager; }
+    ApolloMonetization::LicenseState getLicenseState() const { return cachedLicenseState; }
+    void setLicenseState(const ApolloMonetization::LicenseState& state);
+
     //==============================================================================
     // Project State Access
     Project::ProjectState& getProjectState() { return projectState; }
@@ -234,6 +241,10 @@ private:
     juce::String cachedSponsorFeedUrl;
     mutable juce::String sponsorImpressionDateKey;
     mutable std::map<juce::String, int> sponsorDailyImpressionCounts;
+
+    // Desktop license manager & cached signed entitlement state (Slice 23E)
+    ApolloMonetization::LicenseManager licenseManager;
+    ApolloMonetization::LicenseState cachedLicenseState;
 
     static juce::String getTodayDateKey();
     void loadSponsorDailyImpressionsFromSettings() const;

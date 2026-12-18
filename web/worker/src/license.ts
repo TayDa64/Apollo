@@ -86,6 +86,8 @@ export interface WorkerEnv {
   STRIPE_PRICE_FOUNDER_LIFETIME?: string;
   MODEL_PACK_OBJECT_KEY?: string;
   MODEL_PACK_MANIFEST_KEY?: string;
+  CORE_INSTALLER_R2_KEY?: string;
+  RELEASE_MANIFEST_OBJECT_KEY?: string;
   SPONSOR_FEED_OBJECT_KEY?: string;
   STRIPE_API_BASE?: string;
   STRIPE_SECRET_KEY?: string;
@@ -173,6 +175,46 @@ export interface SponsorFeedV1 {
   allowed_click_hosts: string[];
   slots: SponsorSlotV1[];
 }
+
+export interface ReleaseCoreManifestV1 {
+  version: string;
+  filename: string;
+  download_url: string;
+  estimated_size_mb: number;
+  installed_size_mb: number;
+  size_bytes: number;
+  sha256: string;
+  min_os: string;
+  [key: string]: unknown;
+}
+
+export interface ReleaseModelPackManifestV1 {
+  version: string;
+  filename: string;
+  download_url: string;
+  estimated_size_gb: number;
+  size_bytes: number;
+  sha256: string;
+  requires_license: boolean;
+  [key: string]: unknown;
+}
+
+export interface ReleaseManifestV1 {
+  schema_version: number | string;
+  latest_version: string;
+  download_url: string;
+  sha256: string;
+  size_bytes: number;
+  release_notes: string;
+  released_at?: string;
+  core: ReleaseCoreManifestV1;
+  model_pack: ReleaseModelPackManifestV1;
+  [key: string]: unknown;
+}
+
+export const DEFAULT_WORKER_ORIGIN = "https://apollo-license-api.liku408.workers.dev";
+export const DEFAULT_CORE_INSTALLER_KEY = "ApolloSetup-v1.0.0.exe";
+export const DEFAULT_RELEASE_MANIFEST_KEY = "manifest.json";
 
 export function licenseKvKey(licenseKey: string): string {
   return `lic:${normalizeLicenseKey(licenseKey)}`;
@@ -1028,4 +1070,276 @@ export async function getSponsorFeed(
     );
   }
   return { feed: buildDefaultSponsorFeed(), source: "fallback" };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asNonNegativeInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.floor(value);
+}
+
+function asPositiveNumber(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * Strictly validates that an R2 filename / object key is a single safe path segment
+ * with no directory traversal (`..`), slashes (`/` or `\`), whitespace, or header-breaking chars.
+ */
+export function sanitizeSinglePathSegment(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function isProtectedModelPackKey(candidate: string, env: WorkerEnv): boolean {
+  const normalized = candidate.toLowerCase();
+  const protectedKeys = new Set<string>([
+    "apollo-offline-models-v1.0.0.zip",
+    "model_pack_manifest.json",
+  ]);
+  for (const configured of [env.MODEL_PACK_OBJECT_KEY, env.MODEL_PACK_MANIFEST_KEY]) {
+    if (configured) {
+      const trimmed = configured.trim().toLowerCase();
+      if (trimmed) {
+        protectedKeys.add(trimmed);
+        const basename = trimmed.split("/").pop();
+        if (basename) {
+          protectedKeys.add(basename);
+        }
+      }
+    }
+  }
+  return protectedKeys.has(normalized);
+}
+
+/**
+ * Built-in fallback release manifest served by `GET /v1/manifest` before `manifest.json`
+ * is uploaded to the private `apollo-downloads` R2 bucket.
+ * Compatible with both Apollo Desktop `UpdateManager.h` (top-level fields) and
+ * `likulabs-apollo.pages.dev` (`core` and `model_pack` sections).
+ */
+export function buildDefaultReleaseManifest(): ReleaseManifestV1 {
+  return {
+    schema_version: 1,
+    latest_version: "1.0.0",
+    download_url: `${DEFAULT_WORKER_ORIGIN}/v1/downloads/core`,
+    sha256: "PENDING_RELEASE_BUILD",
+    size_bytes: 0,
+    release_notes: "Apollo v1.0.0 Holiday Launch Release",
+    core: {
+      version: "1.0.0",
+      filename: DEFAULT_CORE_INSTALLER_KEY,
+      download_url: `${DEFAULT_WORKER_ORIGIN}/v1/downloads/core`,
+      estimated_size_mb: 350,
+      installed_size_mb: 950,
+      size_bytes: 0,
+      sha256: "PENDING_RELEASE_BUILD",
+      min_os: "Windows 10 (21H2+) / Windows 11 64-bit",
+    },
+    model_pack: {
+      version: "1.0.0",
+      filename: "Apollo-Offline-Models-v1.0.0.zip",
+      download_url: `${DEFAULT_WORKER_ORIGIN}/v1/downloads/model-pack`,
+      estimated_size_gb: 12.7,
+      size_bytes: 0,
+      sha256: "PENDING_MODEL_PACK_BUILD",
+      requires_license: true,
+    },
+  };
+}
+
+function normalizeReleaseManifest(parsed: Record<string, unknown>): ReleaseManifestV1 {
+  const fallback = buildDefaultReleaseManifest();
+  const rawBundles = isPlainRecord(parsed.bundles) ? parsed.bundles : null;
+  const rawCore = isPlainRecord(parsed.core)
+    ? parsed.core
+    : rawBundles && isPlainRecord(rawBundles.core)
+      ? rawBundles.core
+      : null;
+  const rawModelPack = isPlainRecord(parsed.model_pack)
+    ? parsed.model_pack
+    : rawBundles && isPlainRecord(rawBundles.offline_models)
+      ? rawBundles.offline_models
+      : null;
+
+  const latestVersion =
+    asNonEmptyString(parsed.latest_version) ??
+    asNonEmptyString(rawCore?.version) ??
+    asNonEmptyString(parsed.version) ??
+    fallback.latest_version;
+
+  const coreDownloadUrl =
+    asNonEmptyString(rawCore?.download_url) ??
+    asNonEmptyString(parsed.download_url) ??
+    asNonEmptyString(rawCore?.url) ??
+    fallback.core.download_url;
+
+  const topDownloadUrl = asNonEmptyString(parsed.download_url) ?? coreDownloadUrl;
+
+  const coreSha256 =
+    asNonEmptyString(rawCore?.sha256) ??
+    asNonEmptyString(parsed.sha256) ??
+    fallback.core.sha256;
+
+  const topSha256 = asNonEmptyString(parsed.sha256) ?? coreSha256;
+
+  const coreSizeBytes =
+    asNonNegativeInt(rawCore?.size_bytes) ??
+    asNonNegativeInt(parsed.size_bytes) ??
+    fallback.core.size_bytes;
+
+  const topSizeBytes = asNonNegativeInt(parsed.size_bytes) ?? coreSizeBytes;
+
+  const releaseNotes = asNonEmptyString(parsed.release_notes) ?? fallback.release_notes;
+
+  const coreFilename = sanitizeSinglePathSegment(rawCore?.filename) ?? fallback.core.filename;
+  const modelPackFilename =
+    sanitizeSinglePathSegment(rawModelPack?.filename) ?? fallback.model_pack.filename;
+
+  const core: ReleaseCoreManifestV1 = {
+    ...(rawCore ?? {}),
+    version: asNonEmptyString(rawCore?.version) ?? latestVersion,
+    filename: coreFilename,
+    download_url: coreDownloadUrl,
+    estimated_size_mb:
+      asPositiveNumber(rawCore?.estimated_size_mb) ?? fallback.core.estimated_size_mb,
+    installed_size_mb:
+      asPositiveNumber(rawCore?.installed_size_mb) ?? fallback.core.installed_size_mb,
+    size_bytes: coreSizeBytes,
+    sha256: coreSha256,
+    min_os:
+      asNonEmptyString(rawCore?.min_os) ??
+      asNonEmptyString(parsed.minimum_os) ??
+      fallback.core.min_os,
+  };
+
+  const modelPack: ReleaseModelPackManifestV1 = {
+    ...(rawModelPack ?? {}),
+    version: asNonEmptyString(rawModelPack?.version) ?? latestVersion,
+    filename: modelPackFilename,
+    download_url:
+      asNonEmptyString(rawModelPack?.download_url) ?? fallback.model_pack.download_url,
+    estimated_size_gb:
+      asPositiveNumber(rawModelPack?.estimated_size_gb) ?? fallback.model_pack.estimated_size_gb,
+    size_bytes: asNonNegativeInt(rawModelPack?.size_bytes) ?? fallback.model_pack.size_bytes,
+    sha256: asNonEmptyString(rawModelPack?.sha256) ?? fallback.model_pack.sha256,
+    requires_license:
+      typeof rawModelPack?.requires_license === "boolean"
+        ? rawModelPack.requires_license
+        : true,
+  };
+
+  const schemaVersion =
+    typeof parsed.schema_version === "number" || typeof parsed.schema_version === "string"
+      ? parsed.schema_version
+      : fallback.schema_version;
+
+  return {
+    ...parsed,
+    schema_version: schemaVersion,
+    latest_version: latestVersion,
+    download_url: topDownloadUrl,
+    sha256: topSha256,
+    size_bytes: topSizeBytes,
+    release_notes: releaseNotes,
+    core,
+    model_pack: modelPack,
+  };
+}
+
+/**
+ * Loads `manifest.json` from private R2 if present and valid JSON; otherwise serves the
+ * built-in fallback release manifest with all top-level updater and nested website fields.
+ */
+export async function getReleaseManifest(
+  env: WorkerEnv,
+): Promise<{ manifest: ReleaseManifestV1; source: "r2" | "fallback" }> {
+  const objectKey = (env.RELEASE_MANIFEST_OBJECT_KEY || DEFAULT_RELEASE_MANIFEST_KEY).trim();
+  try {
+    const obj = await env.APOLLO_DOWNLOADS.get(objectKey);
+    if (obj) {
+      const text = await obj.text();
+      const parsed = JSON.parse(text) as unknown;
+      if (isPlainRecord(parsed)) {
+        return { manifest: normalizeReleaseManifest(parsed), source: "r2" };
+      }
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        message: "release_manifest_r2_fallback",
+        object_key: objectKey,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+  return { manifest: buildDefaultReleaseManifest(), source: "fallback" };
+}
+
+/**
+ * Resolves the private-R2 object key for the public Apollo Core installer (`GET /v1/downloads/core`).
+ * Prefers a sanitized single-segment `manifest.core.filename` from R2 `manifest.json` when present,
+ * falling back to `env.CORE_INSTALLER_R2_KEY || "ApolloSetup-v1.0.0.exe"`.
+ * Strictly refuses path traversal (`..`, `/`, `\`) and protected Bundle 2 model-pack keys.
+ */
+export async function resolveCoreInstallerKey(env: WorkerEnv): Promise<string> {
+  const manifestKey = (env.RELEASE_MANIFEST_OBJECT_KEY || DEFAULT_RELEASE_MANIFEST_KEY).trim();
+  try {
+    const obj = await env.APOLLO_DOWNLOADS.get(manifestKey);
+    if (obj) {
+      const parsed = JSON.parse(await obj.text()) as unknown;
+      if (isPlainRecord(parsed)) {
+        const rawBundles = isPlainRecord(parsed.bundles) ? parsed.bundles : null;
+        const rawCore = isPlainRecord(parsed.core)
+          ? parsed.core
+          : rawBundles && isPlainRecord(rawBundles.core)
+            ? rawBundles.core
+            : null;
+        const manifestFilename = sanitizeSinglePathSegment(rawCore?.filename);
+        if (manifestFilename && !isProtectedModelPackKey(manifestFilename, env)) {
+          return manifestFilename;
+        }
+      }
+    }
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        message: "core_installer_manifest_lookup_fallback",
+        object_key: manifestKey,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+
+  const envKey = sanitizeSinglePathSegment(env.CORE_INSTALLER_R2_KEY);
+  if (envKey && !isProtectedModelPackKey(envKey, env)) {
+    return envKey;
+  }
+
+  return DEFAULT_CORE_INSTALLER_KEY;
 }

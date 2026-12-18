@@ -17,8 +17,10 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <atomic>
 #include <unordered_map>
 #include "../Application/AppState.h"
+#include "../Application/UpdateManager.h"
 #include "../Communication/AgentBridgeClient.h"
 #include "../Communication/Messages.h"
 #include "../Project/AgentThreadState.h"
@@ -353,6 +355,12 @@ public:
     /** Access the additive Slice 5A JSON-RPC client (also injectable for headless tests) */
     AgentBridgeClient& getRsiBridgeClient() { return rsiBridgeClient; }
 
+    /** Access the Slice 23E in-app update manager (also injectable for headless tests) */
+    ApolloUpdates::UpdateManager& getUpdateManager() noexcept { return updateManager; }
+    const ApolloUpdates::UpdateManager& getUpdateManager() const noexcept { return updateManager; }
+    bool hasCachedAvailableUpdate() const noexcept { return hasAvailableUpdate; }
+    juce::String getCachedUpdateStatusText() const { return cachedUpdateStatusText; }
+
     /** Update provider selector options from /agent/providers_response JSON */
     void updateProvidersFromJson(const juce::String& json);
 
@@ -496,6 +504,8 @@ private:
     void recordCancelledStreamRequest(const juce::String& requestId);
     bool isStreamRequestCancelled(const juce::String& requestId) const;
     void updateAskButtonStreamingStyle();
+    void triggerSilentStartupUpdateCheck();
+    void triggerSilentStartupLicenseVerify();
     juce::String resolveProviderDisplayName(const juce::String& providerId) const;
     SessionContextSnapshot buildCurrentContextSnapshot() const;
     
@@ -579,6 +589,14 @@ private:
     static constexpr int64_t kStemProposalDebounceMs = 1500;
     std::unordered_map<const ChatMessageCard*, int64_t> recentStemProposalClickMs;
     std::unique_ptr<AgentSettingsDialogWindow> settingsWindow;
+
+    // Slice 23E: In-app auto-updater & async license activation state
+    ApolloUpdates::UpdateManager updateManager;
+    ApolloUpdates::UpdateManifest cachedAvailableUpdate;
+    bool hasAvailableUpdate = false;
+    juce::String cachedUpdateStatusText { "Apollo v1.0.0 - Up to date" };
+    std::atomic<bool> licenseOpInFlight { false };
+    std::atomic<bool> updateOpInFlight { false };
 
     // Chat thread viewport
     juce::Viewport chatViewport;

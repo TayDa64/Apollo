@@ -7,7 +7,9 @@ import {
   activateLicense,
   deactivateLicense,
   getCheckoutResult,
+  getReleaseManifest,
   getSponsorFeed,
+  resolveCoreInstallerKey,
   subscribeWaitlist,
   validateDownloadLicense,
   verifyLicense,
@@ -107,7 +109,7 @@ function applySecurityAndCorsHeaders(
     headers.set("Vary", "Origin");
     headers.set(
       "Access-Control-Expose-Headers",
-      "Content-Length, Content-Range, Accept-Ranges, ETag, Content-Disposition, X-Apollo-Feed-Source",
+      "Content-Length, Content-Range, Accept-Ranges, ETag, Content-Disposition, X-Apollo-Feed-Source, X-Apollo-Manifest-Source",
     );
   }
 }
@@ -393,6 +395,119 @@ async function handleModelPackDownload(
   return new Response(fullObj.body, { status: 200, headers });
 }
 
+async function handleReleaseManifest(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const { manifest, source } = await getReleaseManifest(env);
+  const payload = JSON.stringify(manifest);
+  const byteLength = new TextEncoder().encode(payload).byteLength;
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "public, max-age=120",
+    "Content-Length": String(byteLength),
+    "X-Apollo-Manifest-Source": source,
+  });
+  applySecurityAndCorsHeaders(headers, allowedOrigin);
+  if (request.method.toUpperCase() === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(payload, { status: 200, headers });
+}
+
+async function handleCoreInstallerDownload(
+  request: Request,
+  env: WorkerEnv,
+  allowedOrigin: string | null,
+): Promise<Response> {
+  const objectKey = await resolveCoreInstallerKey(env);
+  const notUploadedResponse = () =>
+    jsonResponse(
+      {
+        ok: false,
+        error: "core_installer_not_uploaded",
+        detail: `Core installer '${objectKey}' is not yet uploaded to private R2 storage.`,
+        object_key: objectKey,
+      },
+      404,
+      allowedOrigin,
+    );
+
+  if (request.method.toUpperCase() === "HEAD") {
+    const head = await env.APOLLO_DOWNLOADS.head(objectKey);
+    if (!head) {
+      return notUploadedResponse();
+    }
+    const headers = new Headers();
+    head.writeHttpMetadata(headers);
+    headers.set("Content-Type", "application/vnd.microsoft.portable-executable");
+    headers.set("ETag", head.httpEtag);
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("Content-Length", String(head.size));
+    headers.set("Content-Disposition", `attachment; filename="${objectKey}"`);
+    headers.set("Cache-Control", "public, max-age=300");
+    applySecurityAndCorsHeaders(headers, allowedOrigin);
+    return new Response(null, { status: 200, headers });
+  }
+
+  const rangeHeader = request.headers.get("Range");
+  if (rangeHeader) {
+    const head = await env.APOLLO_DOWNLOADS.head(objectKey);
+    if (!head) {
+      return notUploadedResponse();
+    }
+
+    const parsedRange = parseSingleByteRange(rangeHeader, head.size);
+    if (!parsedRange) {
+      const headers = new Headers({
+        "Content-Range": `bytes */${head.size}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=300",
+      });
+      applySecurityAndCorsHeaders(headers, allowedOrigin);
+      return new Response("Range Not Satisfiable", { status: 416, headers });
+    }
+
+    const partialObj = await env.APOLLO_DOWNLOADS.get(objectKey, {
+      range: { offset: parsedRange.offset, length: parsedRange.length },
+    });
+    if (!partialObj) {
+      return notUploadedResponse();
+    }
+
+    const headers = new Headers();
+    partialObj.writeHttpMetadata(headers);
+    headers.set("Content-Type", "application/vnd.microsoft.portable-executable");
+    headers.set("ETag", partialObj.httpEtag);
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("Content-Range", `bytes ${parsedRange.offset}-${parsedRange.end}/${head.size}`);
+    headers.set("Content-Length", String(parsedRange.length));
+    headers.set("Content-Disposition", `attachment; filename="${objectKey}"`);
+    headers.set("Cache-Control", "public, max-age=300");
+    applySecurityAndCorsHeaders(headers, allowedOrigin);
+    // Stream R2 body directly without buffering into Worker memory.
+    return new Response(partialObj.body, { status: 206, headers });
+  }
+
+  const fullObj = await env.APOLLO_DOWNLOADS.get(objectKey);
+  if (!fullObj) {
+    return notUploadedResponse();
+  }
+
+  const headers = new Headers();
+  fullObj.writeHttpMetadata(headers);
+  headers.set("Content-Type", "application/vnd.microsoft.portable-executable");
+  headers.set("ETag", fullObj.httpEtag);
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Content-Length", String(fullObj.size));
+  headers.set("Content-Disposition", `attachment; filename="${objectKey}"`);
+  headers.set("Cache-Control", "public, max-age=300");
+  applySecurityAndCorsHeaders(headers, allowedOrigin);
+  // Stream R2 body directly without buffering into Worker memory.
+  return new Response(fullObj.body, { status: 200, headers });
+}
+
 /**
  * Core Worker request router, exported for direct unit testing and runtime invocation.
  */
@@ -552,6 +667,20 @@ export async function handleRequest(
       }
       const result = await subscribeWaitlist(env, body.data, nowEpochSec);
       return serviceResultResponse(result, allowedOrigin);
+    }
+
+    if (path === "/v1/manifest") {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonResponse({ ok: false, error: "method_not_allowed", path }, 405, allowedOrigin);
+      }
+      return handleReleaseManifest(request, env, allowedOrigin);
+    }
+
+    if (path === "/v1/downloads/core") {
+      if (method !== "GET" && method !== "HEAD") {
+        return jsonResponse({ ok: false, error: "method_not_allowed", path }, 405, allowedOrigin);
+      }
+      return handleCoreInstallerDownload(request, env, allowedOrigin);
     }
 
     if (path === "/v1/downloads/model-pack") {

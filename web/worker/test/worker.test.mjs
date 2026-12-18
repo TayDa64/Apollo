@@ -1039,3 +1039,316 @@ test("G23B-01.9: wrangler.jsonc locks exact Cloudflare/Stripe resource IDs with 
   assert.equal("STRIPE_WEBHOOK_SECRET" in cfg.vars, false);
   assert.equal("LICENSE_SIGNING_SECRET" in cfg.vars, false);
 });
+
+test("G23E-B1.1: GET/HEAD /v1/manifest fallback schema, CORS, Cache-Control, and R2 override normalization", async () => {
+  const env = createTestEnv();
+
+  // 1. Built-in fallback when manifest.json is not yet uploaded to private R2
+  const fallbackRes = await handleRequest(
+    makeRequest("/v1/manifest", {
+      method: "GET",
+      headers: { Origin: "https://likulabs-apollo.pages.dev" },
+    }),
+    env,
+  );
+  assert.equal(fallbackRes.status, 200);
+  assert.equal(fallbackRes.headers.get("Content-Type"), "application/json; charset=utf-8");
+  assert.equal(fallbackRes.headers.get("Cache-Control"), "public, max-age=120");
+  assert.equal(fallbackRes.headers.get("Access-Control-Allow-Origin"), "https://likulabs-apollo.pages.dev");
+  assert.equal(fallbackRes.headers.get("Vary"), "Origin");
+  assert.equal(fallbackRes.headers.get("X-Apollo-Manifest-Source"), "fallback");
+
+  const fallbackRawText = await fallbackRes.text();
+  assert.equal(fallbackRawText.includes(".r2.dev"), false, "Private R2 bucket must never expose .r2.dev URLs");
+  const fallback = JSON.parse(fallbackRawText);
+
+  assert.deepEqual(fallback, {
+    schema_version: 1,
+    latest_version: "1.0.0",
+    download_url: "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+    sha256: "PENDING_RELEASE_BUILD",
+    size_bytes: 0,
+    release_notes: "Apollo v1.0.0 Holiday Launch Release",
+    core: {
+      version: "1.0.0",
+      filename: "ApolloSetup-v1.0.0.exe",
+      download_url: "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+      estimated_size_mb: 350,
+      installed_size_mb: 950,
+      size_bytes: 0,
+      sha256: "PENDING_RELEASE_BUILD",
+      min_os: "Windows 10 (21H2+) / Windows 11 64-bit",
+    },
+    model_pack: {
+      version: "1.0.0",
+      filename: "Apollo-Offline-Models-v1.0.0.zip",
+      download_url: "https://apollo-license-api.liku408.workers.dev/v1/downloads/model-pack",
+      estimated_size_gb: 12.7,
+      size_bytes: 0,
+      sha256: "PENDING_MODEL_PACK_BUILD",
+      requires_license: true,
+    },
+  });
+
+  // HEAD /v1/manifest returns matching headers with empty body
+  const headRes = await handleRequest(
+    makeRequest("/v1/manifest", {
+      method: "HEAD",
+      headers: { Origin: "https://apollo.likulabs.cloud" },
+    }),
+    env,
+  );
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("Cache-Control"), "public, max-age=120");
+  assert.equal(headRes.headers.get("Access-Control-Allow-Origin"), "https://apollo.likulabs.cloud");
+  assert.equal(headRes.headers.get("Content-Length"), String(new TextEncoder().encode(fallbackRawText).byteLength));
+  assert.equal(await headRes.text(), "");
+
+  // Non-GET/HEAD method -> 405
+  const postRes = await handleRequest(makeRequest("/v1/manifest", { method: "POST" }), env);
+  assert.equal(postRes.status, 405);
+
+  // 2. R2 override with nested core/model_pack ensures top-level UpdateManager.h fields are always present
+  const validShaCore = "a".repeat(64);
+  const validShaModel = "b".repeat(64);
+  env.APOLLO_DOWNLOADS.seed(
+    "manifest.json",
+    JSON.stringify({
+      schema_version: 1,
+      released_at: "2026-12-25T00:00:00Z",
+      release_notes: "Apollo v1.1.0 Performance & Auto-Updater Release",
+      core: {
+        version: "1.1.0",
+        filename: "ApolloSetup-v1.1.0.exe",
+        download_url: "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+        size_bytes: 371234567,
+        sha256: validShaCore,
+      },
+      model_pack: {
+        version: "1.1.0",
+        size_bytes: 13636521165,
+        sha256: validShaModel,
+        requires_license: true,
+      },
+    }),
+    "application/json",
+  );
+
+  const r2NestedRes = await handleRequest(makeRequest("/v1/manifest"), env);
+  assert.equal(r2NestedRes.status, 200);
+  assert.equal(r2NestedRes.headers.get("Cache-Control"), "public, max-age=120");
+  assert.equal(r2NestedRes.headers.get("X-Apollo-Manifest-Source"), "r2");
+  const r2Nested = await r2NestedRes.json();
+  assert.equal(r2Nested.latest_version, "1.1.0");
+  assert.equal(r2Nested.download_url, "https://apollo-license-api.liku408.workers.dev/v1/downloads/core");
+  assert.equal(r2Nested.sha256, validShaCore);
+  assert.equal(r2Nested.size_bytes, 371234567);
+  assert.equal(r2Nested.release_notes, "Apollo v1.1.0 Performance & Auto-Updater Release");
+  assert.equal(r2Nested.released_at, "2026-12-25T00:00:00Z");
+  assert.equal(r2Nested.core.filename, "ApolloSetup-v1.1.0.exe");
+  assert.equal(r2Nested.core.estimated_size_mb, 350);
+  assert.equal(r2Nested.core.installed_size_mb, 950);
+  assert.equal(r2Nested.model_pack.sha256, validShaModel);
+  assert.equal(r2Nested.model_pack.requires_license, true);
+
+  // 3. R2 override with flat updater JSON synthesizes nested core & model_pack cleanly
+  const flatSha = "c".repeat(64);
+  env.APOLLO_DOWNLOADS.seed(
+    "manifest.json",
+    JSON.stringify({
+      latest_version: "1.2.0",
+      download_url: "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+      sha256: flatSha,
+      size_bytes: 388000000,
+      release_notes: "Apollo v1.2.0 Flat Manifest",
+    }),
+    "application/json",
+  );
+  const r2FlatRes = await handleRequest(makeRequest("/v1/manifest"), env);
+  assert.equal(r2FlatRes.status, 200);
+  assert.equal(r2FlatRes.headers.get("X-Apollo-Manifest-Source"), "r2");
+  const r2Flat = await r2FlatRes.json();
+  assert.equal(r2Flat.latest_version, "1.2.0");
+  assert.equal(r2Flat.core.version, "1.2.0");
+  assert.equal(r2Flat.core.sha256, flatSha);
+  assert.equal(r2Flat.core.size_bytes, 388000000);
+  assert.equal(r2Flat.model_pack.requires_license, true);
+
+  // 4. Corrupted JSON in R2 gracefully falls back to built-in manifest
+  env.APOLLO_DOWNLOADS.seed("manifest.json", "{not valid json", "application/json");
+  const corruptRes = await handleRequest(makeRequest("/v1/manifest"), env);
+  assert.equal(corruptRes.status, 200);
+  assert.equal(corruptRes.headers.get("X-Apollo-Manifest-Source"), "fallback");
+  assert.equal((await corruptRes.json()).latest_version, "1.0.0");
+});
+
+test("G23E-B1.2: GET/HEAD /v1/downloads/core public private-R2 streaming (200/206/416/404), sanitization & model-pack 401 gate", async () => {
+  const env = createTestEnv();
+
+  // Seed paid Bundle 2 model pack in the same private R2 bucket
+  env.APOLLO_DOWNLOADS.seed("Apollo-Offline-Models-v1.0.0.zip", "SECRET_PAID_MODEL_BYTES", "application/zip");
+
+  // 1. Clean 404 JSON when Core installer is not yet uploaded (public, NO license header)
+  const missingGet = await handleRequest(makeRequest("/v1/downloads/core"), env);
+  assert.equal(missingGet.status, 404);
+  const missingJson = await missingGet.json();
+  assert.equal(missingJson.ok, false);
+  assert.equal(missingJson.error, "core_installer_not_uploaded");
+  assert.equal(typeof missingJson.detail, "string");
+  assert.ok(missingJson.detail.length > 0);
+
+  const missingHead = await handleRequest(makeRequest("/v1/downloads/core", { method: "HEAD" }), env);
+  assert.equal(missingHead.status, 404);
+  assert.equal((await missingHead.json()).error, "core_installer_not_uploaded");
+
+  // 2. Seed Core installer binary (120 bytes) and verify public HEAD, 200, 206, 416 without any license key
+  const installerPayload = "MZ_APOLLO_SETUP_BINARY_BLOCK_".repeat(4) + "END!";
+  assert.equal(installerPayload.length, 120);
+  env.APOLLO_DOWNLOADS.seed("ApolloSetup-v1.0.0.exe", installerPayload, "application/octet-stream");
+
+  const headRes = await handleRequest(
+    makeRequest("/v1/downloads/core", {
+      method: "HEAD",
+      headers: { Origin: "https://likulabs-apollo.pages.dev" },
+    }),
+    env,
+  );
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("Content-Type"), "application/vnd.microsoft.portable-executable");
+  assert.equal(headRes.headers.get("Content-Disposition"), 'attachment; filename="ApolloSetup-v1.0.0.exe"');
+  assert.equal(headRes.headers.get("Accept-Ranges"), "bytes");
+  assert.equal(headRes.headers.get("Cache-Control"), "public, max-age=300");
+  assert.equal(headRes.headers.get("Content-Length"), "120");
+  assert.ok(headRes.headers.get("ETag"));
+  assert.equal(headRes.headers.get("Access-Control-Allow-Origin"), "https://likulabs-apollo.pages.dev");
+  assert.equal(await headRes.text(), "");
+
+  // Full 200 GET stream (public, no X-Apollo-License-Key)
+  const fullRes = await handleRequest(makeRequest("/v1/downloads/core"), env);
+  assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers.get("Content-Type"), "application/vnd.microsoft.portable-executable");
+  assert.equal(fullRes.headers.get("Content-Disposition"), 'attachment; filename="ApolloSetup-v1.0.0.exe"');
+  assert.equal(fullRes.headers.get("Accept-Ranges"), "bytes");
+  assert.equal(fullRes.headers.get("Cache-Control"), "public, max-age=300");
+  assert.equal(fullRes.headers.get("Content-Length"), "120");
+  assert.ok(fullRes.headers.get("ETag"));
+  assert.equal(await fullRes.text(), installerPayload);
+
+  // 206 Partial Content explicit Range
+  const rangeRes = await handleRequest(
+    makeRequest("/v1/downloads/core", { headers: { Range: "bytes=0-19" } }),
+    env,
+  );
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get("Content-Type"), "application/vnd.microsoft.portable-executable");
+  assert.equal(rangeRes.headers.get("Content-Disposition"), 'attachment; filename="ApolloSetup-v1.0.0.exe"');
+  assert.equal(rangeRes.headers.get("Accept-Ranges"), "bytes");
+  assert.equal(rangeRes.headers.get("Cache-Control"), "public, max-age=300");
+  assert.equal(rangeRes.headers.get("Content-Range"), "bytes 0-19/120");
+  assert.equal(rangeRes.headers.get("Content-Length"), "20");
+  assert.ok(rangeRes.headers.get("ETag"));
+  assert.equal(await rangeRes.text(), installerPayload.slice(0, 20));
+
+  // 206 Partial Content open-ended resumable Range
+  const resumeRes = await handleRequest(
+    makeRequest("/v1/downloads/core", { headers: { Range: "bytes=100-" } }),
+    env,
+  );
+  assert.equal(resumeRes.status, 206);
+  assert.equal(resumeRes.headers.get("Content-Range"), "bytes 100-119/120");
+  assert.equal(resumeRes.headers.get("Content-Length"), "20");
+  assert.equal(await resumeRes.text(), installerPayload.slice(100));
+
+  // 206 Partial Content suffix Range
+  const suffixRes = await handleRequest(
+    makeRequest("/v1/downloads/core", { headers: { Range: "bytes=-15" } }),
+    env,
+  );
+  assert.equal(suffixRes.status, 206);
+  assert.equal(suffixRes.headers.get("Content-Range"), "bytes 105-119/120");
+  assert.equal(suffixRes.headers.get("Content-Length"), "15");
+  assert.equal(await suffixRes.text(), installerPayload.slice(-15));
+
+  // 416 Unsatisfiable Range
+  const badRangeRes = await handleRequest(
+    makeRequest("/v1/downloads/core", { headers: { Range: "bytes=999-1200" } }),
+    env,
+  );
+  assert.equal(badRangeRes.status, 416);
+  assert.equal(badRangeRes.headers.get("Content-Range"), "bytes */120");
+  assert.equal(badRangeRes.headers.get("Accept-Ranges"), "bytes");
+
+  // 405 Method Not Allowed
+  const postCore = await handleRequest(makeRequest("/v1/downloads/core", { method: "POST" }), env);
+  assert.equal(postCore.status, 405);
+
+  // 3. Dynamic filename resolution via env.CORE_INSTALLER_R2_KEY and R2 manifest.core.filename
+  const envCustomKey = createTestEnv({ CORE_INSTALLER_R2_KEY: "ApolloSetup-v1.0.5.exe" });
+  envCustomKey.APOLLO_DOWNLOADS.seed("ApolloSetup-v1.0.5.exe", "MZ_V105_PAYLOAD");
+  const customKeyRes = await handleRequest(makeRequest("/v1/downloads/core"), envCustomKey);
+  assert.equal(customKeyRes.status, 200);
+  assert.equal(customKeyRes.headers.get("Content-Disposition"), 'attachment; filename="ApolloSetup-v1.0.5.exe"');
+  assert.equal(await customKeyRes.text(), "MZ_V105_PAYLOAD");
+
+  // R2 manifest.core.filename overrides default cleanly
+  env.APOLLO_DOWNLOADS.seed("ApolloSetup-v1.1.0.exe", "MZ_V110_PAYLOAD");
+  env.APOLLO_DOWNLOADS.seed(
+    "manifest.json",
+    JSON.stringify({ core: { version: "1.1.0", filename: "ApolloSetup-v1.1.0.exe" } }),
+    "application/json",
+  );
+  const manifestCoreRes = await handleRequest(makeRequest("/v1/downloads/core"), env);
+  assert.equal(manifestCoreRes.status, 200);
+  assert.equal(manifestCoreRes.headers.get("Content-Disposition"), 'attachment; filename="ApolloSetup-v1.1.0.exe"');
+  assert.equal(await manifestCoreRes.text(), "MZ_V110_PAYLOAD");
+
+  // 4. Strict filename sanitization blocks path traversal (`..`, `/`, `\`) and Bundle 2 smuggling
+  for (const unsafeFilename of [
+    "../Apollo-Offline-Models-v1.0.0.zip",
+    "releases/v1.0.0/ApolloSetup-v1.0.0.exe",
+    "..\\ApolloSetup-v1.0.0.exe",
+    "Apollo-Offline-Models-v1.0.0.zip",
+    'bad.exe"; filename="pwn.exe',
+  ]) {
+    env.APOLLO_DOWNLOADS.seed(
+      "manifest.json",
+      JSON.stringify({ core: { filename: unsafeFilename } }),
+      "application/json",
+    );
+    const safeFallbackRes = await handleRequest(makeRequest("/v1/downloads/core"), env);
+    assert.equal(safeFallbackRes.status, 200, `Expected safe fallback for unsafe filename: ${unsafeFilename}`);
+    assert.equal(
+      safeFallbackRes.headers.get("Content-Disposition"),
+      'attachment; filename="ApolloSetup-v1.0.0.exe"',
+    );
+    assert.equal(await safeFallbackRes.text(), installerPayload);
+  }
+
+  // Unsafe env.CORE_INSTALLER_R2_KEY is also rejected safely
+  const envBadKey = createTestEnv({ CORE_INSTALLER_R2_KEY: "../Apollo-Offline-Models-v1.0.0.zip" });
+  envBadKey.APOLLO_DOWNLOADS.seed("Apollo-Offline-Models-v1.0.0.zip", "SECRET_PAID_MODEL_BYTES");
+  envBadKey.APOLLO_DOWNLOADS.seed("ApolloSetup-v1.0.0.exe", installerPayload);
+  const safeEnvRes = await handleRequest(makeRequest("/v1/downloads/core"), envBadKey);
+  assert.equal(safeEnvRes.status, 200);
+  assert.equal(safeEnvRes.headers.get("Content-Disposition"), 'attachment; filename="ApolloSetup-v1.0.0.exe"');
+  assert.equal(await safeEnvRes.text(), installerPayload);
+
+  // 5. Verify /v1/downloads/model-pack STILL strictly rejects unauthenticated requests with 401
+  const unauthModelGet = await handleRequest(makeRequest("/v1/downloads/model-pack"), env);
+  assert.equal(unauthModelGet.status, 401);
+  assert.equal((await unauthModelGet.json()).error, "license_key_required");
+
+  const unauthModelHead = await handleRequest(
+    makeRequest("/v1/downloads/model-pack", { method: "HEAD" }),
+    env,
+  );
+  assert.equal(unauthModelHead.status, 401);
+  assert.equal((await unauthModelHead.json()).error, "license_key_required");
+
+  const unauthModelManifest = await handleRequest(
+    makeRequest("/v1/downloads/model-pack?manifest=1"),
+    env,
+  );
+  assert.equal(unauthModelManifest.status, 401);
+  assert.equal((await unauthModelManifest.json()).error, "license_key_required");
+});
