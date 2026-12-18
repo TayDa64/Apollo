@@ -196,9 +196,12 @@ test("G23D-01.6: manifest.json is valid JSON with Core, Offline Models, and Deve
 
   assert.equal(manifest.bundles.core.filename, "ApolloSetup-v1.0.0.exe");
   assert.equal(manifest.bundles.core.requires_license, false);
-  assert.ok(typeof manifest.bundles.core.sha256 === "string" && manifest.bundles.core.sha256.length > 0);
+  assert.match(manifest.bundles.core.sha256, /^[a-f0-9]{64}$/);
+  assert.ok(manifest.bundles.core.size_bytes > 0);
 
-  assert.equal(manifest.bundles.offline_models.size_display, "~12.7 GB");
+  assert.equal(manifest.bundles.offline_models.size_display, "12.7 GB");
+  assert.match(manifest.bundles.offline_models.sha256, /^[a-f0-9]{64}$/);
+  assert.ok(manifest.bundles.offline_models.size_bytes > 0);
   assert.equal(manifest.bundles.offline_models.requires_license, true);
   assert.equal(manifest.bundles.offline_models.resumable_range, true);
   assert.equal(manifest.bundles.offline_models.api_endpoint, "/v1/downloads/model-pack");
@@ -365,8 +368,8 @@ test("G23E-D1.1: #requirements section & nav link exist with exact Bundle 1 Core
   for (const token of [
     "Bundle 1",
     "Apollo Core",
+    "162 MB",
     "350 MB",
-    "950 MB",
     "ApolloSetup-v1.0.0.exe",
     "/v1/manifest",
     "Windows 10 (21H2+) or Windows 11 (64-bit)",
@@ -536,12 +539,16 @@ test("G23E-D1.4: manifest.json aligns with /v1/manifest schema and web/site stil
   const manifest = JSON.parse(readSiteFile("manifest.json"));
   assert.equal(manifest.latest_version, "1.0.0");
   assert.ok(manifest.download_url.endsWith("/v1/downloads/core"));
-  assert.equal(manifest.core.estimated_size_mb, 350);
-  assert.equal(manifest.core.installed_size_mb, 950);
+  assert.equal(manifest.core.estimated_size_mb, 162);
+  assert.equal(manifest.core.installed_size_mb, 350);
+  assert.equal(manifest.core.size_bytes, 169947640);
+  assert.match(manifest.core.sha256, /^[a-f0-9]{64}$/);
   assert.equal(manifest.model_pack.estimated_size_gb, 12.7);
+  assert.equal(manifest.model_pack.size_bytes, 13597961601);
+  assert.match(manifest.model_pack.sha256, /^[a-f0-9]{64}$/);
   assert.equal(manifest.model_pack.recommended_disk_gb, 20);
   assert.equal(manifest.bundles.core.api_endpoint, "/v1/downloads/core");
-  assert.equal(manifest.bundles.offline_models.size_display, "~12.7 GB");
+  assert.equal(manifest.bundles.offline_models.size_display, "12.7 GB");
 
   // Re-confirm 0 forbidden repo-host links across web/site/ and 0 street addresses across HTML
   const forbiddenHost = ["git", "hub.com"].join("");
@@ -633,8 +640,8 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
     "https://apollo-license-api.liku408.workers.dev/v1/manifest",
     "./manifest.json"
   ]);
-  assert.equal(domA.map["[data-core-size]"][0].textContent, "~350 MB");
-  assert.equal(domA.map["[data-model-pack-size]"][0].textContent, "~12.7 GB");
+  assert.equal(domA.map["[data-core-size]"][0].textContent, "162 MB");
+  assert.equal(domA.map["[data-model-pack-size]"][0].textContent, "12.7 GB");
   assert.equal(
     domA.map["[data-core-download]"][0].getAttribute("href"),
     "https://apollo-license-api.liku408.workers.dev/v1/downloads/core"

@@ -348,74 +348,99 @@ function Install-EmbeddedPythonRuntime {
     }
 
     Write-Host '[Apollo Installer] Bootstrapping pip in portable Python runtime...'
-    & $embeddedPython $getPipPath --no-warn-script-location --no-cache-dir
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to bootstrap pip in embedded Python (exit code $LASTEXITCODE)."
-    }
-
-    # Minimal Apollo Core CPU runtime dependencies (strictly excludes torch, CUDA, diffusers, pytest, pyright)
-    $corePackages = @(
-        'mido>=1.3.0,<2.0.0',
-        'pydantic>=2.0.0,<3.0.0',
-        'jsonschema>=4.20.0,<5.0.0',
-        'PyYAML>=6.0.0,<7.0.0',
-        'numpy>=1.24.0,<3.0.0',
-        'scipy>=1.11.0,<2.0.0',
-        'soundfile>=0.12.0,<1.0.0',
-        'python-osc>=1.8.0,<2.0.0',
-        'colorama>=0.4.6,<1.0.0',
-        'pygame>=2.0.0,<3.0.0'
-    )
-
-    Write-Host "[Apollo Installer] Installing $($corePackages.Count) minimal core runtime packages..."
-    $pipArgs = @('-m', 'pip', 'install', '--no-cache-dir', '--prefer-binary', '--no-warn-script-location') + $corePackages
-    & $embeddedPython @pipArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "pip install of core runtime packages failed (exit code $LASTEXITCODE)."
-    }
-
-    # Guardrail: verify zero heavy ML/CUDA or dev bloat packages entered site-packages
-    $blockedPackages = @('torch', 'torchvision', 'torchaudio', 'diffusers', 'transformers', 'accelerate', 'triton', 'pytest', 'pyright')
-    $sitePackagesDir = Join-Path $pythonStageDir 'Lib\site-packages'
-    if (Test-Path -LiteralPath $sitePackagesDir) {
-        foreach ($blocked in $blockedPackages) {
-            $blockedHit = @(Get-ChildItem -LiteralPath $sitePackagesDir -Filter "$blocked*" -ErrorAction SilentlyContinue)
-            if ($blockedHit.Count -gt 0) {
-                throw "Blocked bloat package detected in bundled Python site-packages: $blocked"
-            }
+    $prevNoUserSite = $env:PYTHONNOUSERSITE
+    $prevNoBytecode = $env:PYTHONDONTWRITEBYTECODE
+    $env:PYTHONNOUSERSITE = '1'
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    try {
+        & $embeddedPython -s -B $getPipPath --no-warn-script-location --no-cache-dir --ignore-installed
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to bootstrap pip in embedded Python (exit code $LASTEXITCODE)."
         }
 
-        # Prune pip/wheel/setuptools caches and bytecode to keep installer compact
-        Get-ChildItem -LiteralPath $pythonStageDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
-            $_.PSIsContainer -and ($_.Name -eq '__pycache__' -or $_.Name -eq 'tests')
-        } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        # Minimal Apollo Core CPU runtime dependencies (strictly excludes torch, CUDA, diffusers, pytest, pyright)
+        $corePackages = @(
+            'mido>=1.3.0,<2.0.0',
+            'pydantic>=2.0.0,<3.0.0',
+            'jsonschema>=4.20.0,<5.0.0',
+            'PyYAML>=6.0.0,<7.0.0',
+            'numpy>=1.24.0,<3.0.0',
+            'scipy>=1.11.0,<2.0.0',
+            'soundfile>=0.12.0,<1.0.0',
+            'python-osc>=1.8.0,<2.0.0',
+            'colorama>=0.4.6,<1.0.0',
+            'pygame>=2.0.0,<3.0.0'
+        )
 
-        Get-ChildItem -LiteralPath $pythonStageDir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
-            $_.Extension -in @('.pyc', '.pyo', '.pdb')
-        } | Remove-Item -Force -ErrorAction SilentlyContinue
+        Write-Host "[Apollo Installer] Installing $($corePackages.Count) minimal core runtime packages (isolated from host user-site)..."
+        $pipArgs = @('-s', '-B', '-m', 'pip', 'install', '--no-cache-dir', '--prefer-binary', '--no-warn-script-location', '--ignore-installed', '--no-user') + $corePackages
+        & $embeddedPython @pipArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "pip install of core runtime packages failed (exit code $LASTEXITCODE)."
+        }
+
+        # Guardrail: verify zero heavy ML/CUDA or dev bloat packages entered site-packages
+        $blockedPackages = @('torch', 'torchvision', 'torchaudio', 'diffusers', 'transformers', 'accelerate', 'triton', 'pytest', 'pyright')
+        $sitePackagesDir = Join-Path $pythonStageDir 'Lib\site-packages'
+        if (Test-Path -LiteralPath $sitePackagesDir) {
+            foreach ($blocked in $blockedPackages) {
+                $blockedHit = @(Get-ChildItem -LiteralPath $sitePackagesDir -Filter "$blocked*" -ErrorAction SilentlyContinue)
+                if ($blockedHit.Count -gt 0) {
+                    throw "Blocked bloat package detected in bundled Python site-packages: $blocked"
+                }
+            }
+
+            # Prune bytecode and embedded package tests to keep installer compact and spotless
+            Get-ChildItem -LiteralPath $pythonStageDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+                $_.PSIsContainer -and ($_.Name -eq '__pycache__' -or $_.Name -eq 'tests')
+            } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+            Get-ChildItem -LiteralPath $pythonStageDir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
+                $_.Extension -in @('.pyc', '.pyo', '.pdb')
+            } | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+
+        # Smoke-test bundled runtime imports strictly isolated from host user-site (-s -B)
+        Write-Host '[Apollo Installer] Verifying isolated bundled Python imports...'
+        & $embeddedPython -s -B -X utf8 -c "import sys; print('sys.path=', sys.path); import mido, pydantic, jsonschema, yaml, numpy, scipy, soundfile, pythonosc, colorama, pygame, main, apollo_colab_kit, multimodal_gen, multimodal_gen.server.worker, multimodal_gen.server.jsonrpc_server; assert all('AppData\\Roaming\\Python' not in str(getattr(m, '__file__', '')) for m in (mido, pydantic, numpy, scipy, soundfile, pygame)); print('apollo-core-python-ok')"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Bundled Python smoke import check failed (exit code $LASTEXITCODE)."
+        }
+    }
+    finally {
+        $env:PYTHONNOUSERSITE = $prevNoUserSite
+        $env:PYTHONDONTWRITEBYTECODE = $prevNoBytecode
     }
 
-    # Smoke-test bundled runtime imports including multimodal_gen
-    Write-Host '[Apollo Installer] Verifying bundled Python imports...'
-    & $embeddedPython -X utf8 -c "import mido, pydantic, jsonschema, yaml, numpy, scipy, soundfile, pythonosc, colorama, pygame, multimodal_gen; print('apollo-core-python-ok')"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Bundled Python smoke import check failed (exit code $LASTEXITCODE)."
-    }
+    # Final bytecode sweep across entire staging tree
+    Get-ChildItem -LiteralPath $TargetStagingDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.PSIsContainer -and $_.Name -eq '__pycache__'
+    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $TargetStagingDir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.Extension -in @('.pyc', '.pyo', '.pdb')
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 function Assert-SpotlessStagingTree {
     param(
         [Parameter(Mandatory = $true)][string]$TargetStagingDir
     )
-    $forbiddenDirs = @('.git', '.venv', 'output', 'models', '__pycache__', '.pytest_cache', '.apollo')
+    $resolvedRoot = (Resolve-Path -LiteralPath $TargetStagingDir).Path.TrimEnd('\', '/')
+    $forbiddenDirsAnywhere = @('.git', '.venv', '__pycache__', '.pytest_cache', '.apollo')
+    $forbiddenRootDirs = @('output', 'models')
     $forbiddenExts = @('.pdb', '.pyc', '.pyo', '.gguf', '.safetensors')
 
     $violations = New-Object 'System.Collections.Generic.List[string]'
     foreach ($item in Get-ChildItem -LiteralPath $TargetStagingDir -Recurse -Force) {
-        if ($item.PSIsContainer -and ($forbiddenDirs -contains $item.Name)) {
-            $violations.Add("Forbidden directory in staging: $($item.FullName)")
+        if ($item.PSIsContainer) {
+            if ($forbiddenDirsAnywhere -contains $item.Name) {
+                $violations.Add("Forbidden directory in staging: $($item.FullName)")
+            }
+            elseif (($forbiddenRootDirs -contains $item.Name) -and ($item.Parent.FullName.TrimEnd('\', '/') -eq $resolvedRoot)) {
+                $violations.Add("Forbidden root directory in staging: $($item.FullName)")
+            }
         }
-        elseif (-not $item.PSIsContainer -and ($forbiddenExts -contains $item.Extension.ToLowerInvariant())) {
+        elseif ($forbiddenExts -contains $item.Extension.ToLowerInvariant()) {
             $violations.Add("Forbidden file extension in staging: $($item.FullName)")
         }
     }
@@ -660,6 +685,21 @@ Write-Host '[Apollo Installer] Copying multimodal_gen (excluding __pycache__, *.
 Copy-FilteredTree `
     -SourceDir (Join-Path $resolvedRepoRoot 'multimodal_gen') `
     -DestinationDir (Join-Path $StagingDir 'multimodal_gen')
+
+$mainPySrc = Join-Path $resolvedRepoRoot 'main.py'
+if (-not (Test-Path -LiteralPath $mainPySrc -PathType Leaf)) {
+    throw "Required generation entrypoint not found: $mainPySrc"
+}
+Write-Host '[Apollo Installer] Copying main.py...'
+Copy-Item -LiteralPath $mainPySrc -Destination (Join-Path $StagingDir 'main.py') -Force
+
+$colabKitSrc = Join-Path $resolvedRepoRoot 'packages\apollo_colab_kit\src\apollo_colab_kit'
+if (Test-Path -LiteralPath $colabKitSrc -PathType Container) {
+    Write-Host '[Apollo Installer] Copying apollo_colab_kit (pure-Python runtime package)...'
+    Copy-FilteredTree `
+        -SourceDir $colabKitSrc `
+        -DestinationDir (Join-Path $StagingDir 'apollo_colab_kit')
+}
 
 Write-Host '[Apollo Installer] Copying configs/ and skills/...'
 Copy-FilteredTree `

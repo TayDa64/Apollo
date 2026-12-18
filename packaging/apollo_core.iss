@@ -24,7 +24,7 @@
 #define AppPublisher "LikuLabs"
 #define AppPublisherURL "https://likulabs-apollo.pages.dev"
 #define AppSupportURL "https://likulabs-apollo.pages.dev/support.html"
-#define AppUpdatesURL "https://likulabs-apollo.pages.dev/#downloads"
+#define AppUpdatesURL "https://likulabs-apollo.pages.dev/#download"
 #define AppExeName "Apollo.exe"
 #define AppAssocName "Apollo Project File"
 #define AppAssocExt ".apollo"
@@ -91,6 +91,7 @@ Name: "associate_apollo"; Description: "Associate {#AppAssocExt} project files w
 ; Core desktop executable, Option-B icon, legal notices, and bundle manifest
 Source: "{#StagingDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\Apollo.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\main.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\apollo_bundle_manifest.json"; DestDir: "{app}"; Flags: ignoreversion
@@ -100,6 +101,7 @@ Source: "{#StagingDir}\python\*"; DestDir: "{app}\python"; Excludes: "*\__pycach
 
 ; Apollo backend engine (pure runtime modules; excludes tests, caches, symbols, dev artifacts)
 Source: "{#StagingDir}\multimodal_gen\*"; DestDir: "{app}\multimodal_gen"; Excludes: "*\__pycache__\*,__pycache__,*.pyc,*.pyo,*.pdb,*\tests\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StagingDir}\apollo_colab_kit\*"; DestDir: "{app}\apollo_colab_kit"; Excludes: "*\__pycache__\*,__pycache__,*.pyc,*.pyo,*.pdb,*\tests\*"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 ; Genre packs, arrangement templates, presets, and agent skills
 Source: "{#StagingDir}\configs\*"; DestDir: "{app}\configs"; Excludes: "*\__pycache__\*,*.pyc,*.pyo,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -137,5 +139,7 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 ; User data in %USERPROFILE%\.apollo (projects, license cache, downloaded offline models) is intentionally preserved.
 Type: files; Name: "{app}\python_server.log"
 Type: files; Name: "{app}\python_backend.log"
+Type: filesandordirs; Name: "{app}\__pycache__"
 Type: filesandordirs; Name: "{app}\multimodal_gen\__pycache__"
+Type: filesandordirs; Name: "{app}\apollo_colab_kit\__pycache__"
 Type: filesandordirs; Name: "{app}\python\__pycache__"

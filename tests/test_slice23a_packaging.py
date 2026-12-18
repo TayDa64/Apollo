@@ -174,8 +174,10 @@ def test_apollo_core_iss_files_allowlist_and_exclusions() -> None:
     # Required Bundle 1 runtime components
     for required_token in (
         r"{#StagingDir}\{#AppExeName}",
+        r"{#StagingDir}\main.py",
         r"{#StagingDir}\python\*",
         r"{#StagingDir}\multimodal_gen\*",
+        r"{#StagingDir}\apollo_colab_kit\*",
         r"{#StagingDir}\configs\*",
         r"{#StagingDir}\skills\*",
         r"{#StagingDir}\tools\fluidsynth\*",
@@ -456,6 +458,12 @@ def test_build_windows_installer_stage_only_offline_fixture(tmp_path: Path) -> N
     (fake_repo / "multimodal_gen" / "tests" / "test_skip.py").write_text("assert True\n", encoding="utf-8")
     (fake_repo / "multimodal_gen" / "symbols.pdb").write_bytes(b"pdb-junk")
 
+    (fake_repo / "main.py").write_text("def run_generation():\n    return None\n", encoding="utf-8")
+    (fake_repo / "packages" / "apollo_colab_kit" / "src" / "apollo_colab_kit").mkdir(parents=True, exist_ok=True)
+    (fake_repo / "packages" / "apollo_colab_kit" / "src" / "apollo_colab_kit" / "__init__.py").write_text(
+        "__version__ = '1.0.0'\n", encoding="utf-8"
+    )
+
     (fake_repo / "configs" / "presets").mkdir(parents=True, exist_ok=True)
     (fake_repo / "configs" / "presets" / "lofi.yaml").write_text("name: lofi\n", encoding="utf-8")
 
@@ -501,11 +509,13 @@ def test_build_windows_installer_stage_only_offline_fixture(tmp_path: Path) -> N
     for rel in (
         "Apollo.exe",
         "Apollo.ico",
+        "main.py",
         "LICENSE.txt",
         "THIRD_PARTY_NOTICES.txt",
         "apollo_bundle_manifest.json",
         "multimodal_gen/__init__.py",
         "multimodal_gen/server/__main__.py",
+        "apollo_colab_kit/__init__.py",
         "configs/presets/lofi.yaml",
         "skills/composer/SKILL.md",
         "tools/fluidsynth/bin/fluidsynth.exe",
