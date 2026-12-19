@@ -1,0 +1,79 @@
+[
+  {
+    "id": "arrange-workspace",
+    "filename": "01-arrange-workspace.png",
+    "width": 1600,
+    "height": 920,
+    "bytes": 210126,
+    "title": "Apollo Desktop Studio Arrange Workspace",
+    "alt": "Apollo Desktop Arrange view showing transport controls at 84 BPM, the Producer Agent sidebar with a completed Neo-Soul generation, five color-coded MIDI tracks plus a Neural Brass audio stem, Master WAV and Follow toggles, and the bottom Analog synth strip.",
+    "caption": "Full Apollo Desktop Studio workspace with Transport, Producer Agent sidebar, multi-track MIDI & Neural Stem arrangement lanes, Master WAV/Follow toggles, and the live Analog Synth Strip.",
+    "section": "tutorial-first-song"
+  },
+  {
+    "id": "mixer-console",
+    "filename": "02-mixer-console.png",
+    "width": 1600,
+    "height": 920,
+    "bytes": 173619,
+    "title": "Pro Studio Mixer Console (Live Mix)",
+    "alt": "Apollo Pro Studio Mixer open in Live Mix mode displaying five MIDI channel strips and a Neural Brass audio channel strip with volume faders, PAN, WID, REV, DLY knobs, Mute and Solo toggles, RET A Reverb, RET B Delay, and Master Bus metering.",
+    "caption": "Docked Pro Studio Mixer in Live Mix mode with per-track faders, PAN/WID/REV/DLY sends, Mute/Solo controls, RET A/B Aux Returns, and the Master Bus meter.",
+    "section": "tutorial-mixer-recording"
+  },
+  {
+    "id": "piano-roll-midi",
+    "filename": "03-piano-roll-midi.png",
+    "width": 1600,
+    "height": 920,
+    "bytes": 110801,
+    "title": "Piano Roll & Multi-Track MIDI Editor",
+    "alt": "Apollo Piano Roll editing Studio Rhodes Mk1 Keys with labeled C3 to C6 keyboard keys, emerald MIDI chord and melody blocks, Ghost notes enabled from companion tracks, 1/8 grid snap, 16 Pads toggle, and Follow playhead controls.",
+    "caption": "Piano Roll & MIDI Editor on Studio Rhodes Mk1 (Keys) featuring labeled octave keys, 1/8 grid snap, multi-track Ghost Notes overlay, and quick 16 Pads handoff.",
+    "section": "tutorial-mixer-recording"
+  },
+  {
+    "id": "stem-studio-chopper",
+    "filename": "04-stem-studio-chopper.png",
+    "width": 1600,
+    "height": 920,
+    "bytes": 123875,
+    "title": "Neural Stem Studio & 16-Pad MPC Chopper",
+    "alt": "Apollo Neural Stem Studio showing the Neural Brass audio stem waveform with 16 numbered chop slice guides, LUFS and peak loudness readout, Audition, Loop Stem, Refine, -> 16 Pads button, GAIN/NORM -16/TRIM/HPF/LPF/PAN knobs, and zero-crossing LOOP/REV/Z-Snap start and end controls.",
+    "caption": "Neural Stem Studio & 16-Pad Chopper displaying the Neural Brass waveform sliced into 16 numbered chop regions with LUFS metering, zero-crossing Z-Snap loop controls, and one-click -> 16 Pads slicing.",
+    "section": "tutorial-stems-mpc"
+  },
+  {
+    "id": "synth-fx-rack",
+    "filename": "05-synth-fx-rack.png",
+    "width": 1600,
+    "height": 920,
+    "bytes": 188473,
+    "title": "Multi-Engine Synth Suite & Master FX Chain Rack",
+    "alt": "Apollo Desktop displaying the Multi-Engine Synth Suite with Basic, Analog, FM-Tine, Pluck, Drums, and Ensemble engines, eight rotary shaping knobs, and the docked FX Chain Rack on Master Bus LIVE showing EQ, Comp, and Limiter inserts with the real-time atomic DSP EQ Curve Inspector.",
+    "caption": "Built-in Multi-Engine Synth Suite (Warm Analog Pad with Tone/Bite/Drive/Attack/Release/Glide/Breath/Space) paired with the live docked Master Bus FX Chain Rack (EQ -> Comp -> Limiter) and EQ Curve Inspector.",
+    "section": "tutorial-synth-fx"
+  },
+  {
+    "id": "settings-license-updater",
+    "filename": "06-settings-license-updater.png",
+    "width": 680,
+    "height": 560,
+    "bytes": 51933,
+    "title": "Producer Agent Settings: License Activation, Auto-Updater & BYOK",
+    "alt": "Apollo Producer Agent Settings Providers & Auth tab displaying Plan Tier Pro (Ad-Free), placeholder License Key APOLLO-PRO-XXXX-XXXX-XXXX with Activate, Deactivate PC, and Upgrade buttons, 3-device offline grace status, SHA-256 Check Updates and Install Update controls, BYOK API key slots, and green Apollo is up to date status.",
+    "caption": "Apollo Producer Agent Settings (Providers & Auth) showing Pro tier license activation, 3-PC seat management with 30-day offline grace, built-in SHA-256 auto-updater controls, and OS Credential Manager BYOK API key slots.",
+    "section": "activation-models"
+  },
+  {
+    "id": "neural-gpu-settings",
+    "filename": "07-neural-gpu-settings.png",
+    "width": 680,
+    "height": 560,
+    "bytes": 46097,
+    "title": "Local GPU (ACE-Step) Neural Stems & VRAM Lifecycle Controls",
+    "alt": "Apollo Producer Agent Settings Neural Stems card configured for Local GPU (ACE-Step) at http://127.0.0.1:8790 with model ace-step-v1, green Connected: ace-step-v1 (Apache-2.0) badge, Start GPU, Free VRAM, Stop, Open Status Page buttons, and 7 min VRAM Idle Offload selector with +10m Extend.",
+    "caption": "On-device Local GPU (ACE-Step v1 Apache-2.0) Neural Stem configuration with live connection status, Start GPU / Free VRAM / Stop controls, and automatic VRAM Idle Offload timer.",
+    "section": "tutorial-stems-mpc"
+  }
+]

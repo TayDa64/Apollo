@@ -1,0 +1,1003 @@
+/* ==========================================================================
+   Apollo by LikuLabs — Documentation & Visual Tutorial Hub Stylesheet
+   Loaded AFTER styles.css. Zero build step, obsidian hardware console theme.
+   ========================================================================== */
+
+:root {
+  --docs-surface: #12161E;
+  --docs-surface-alt: #0E1219;
+  --docs-surface-hover: #171D28;
+  --docs-emerald: #26E07F;
+  --docs-emerald-dim: rgba(38, 224, 127, 0.14);
+  --docs-cyan: #38BDF8;
+  --docs-amber: #F59E0B;
+  --docs-coral: #F43F5E;
+  --docs-coral-dim: rgba(244, 63, 94, 0.14);
+  --docs-sidebar-width: 276px;
+}
+
+/* ==========================================================================
+   Docs Hero Header
+   ========================================================================== */
+
+.docs-hero {
+  position: relative;
+  padding: 56px 0 44px;
+  border-bottom: 1px solid var(--border-hairline);
+  background-image:
+    linear-gradient(rgba(37, 43, 59, 0.24) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(37, 43, 59, 0.24) 1px, transparent 1px);
+  background-size: 40px 40px;
+  background-position: center top;
+}
+
+.docs-hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 0%, transparent 12%, var(--bg-canvas) 84%);
+  pointer-events: none;
+}
+
+.docs-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.65fr);
+  gap: 28px;
+  align-items: end;
+}
+
+.docs-hero-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.docs-hero h1 {
+  margin: 16px 0 12px;
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 3.6vw, 2.95rem);
+  line-height: 1.08;
+  letter-spacing: -0.032em;
+  color: var(--text-primary);
+}
+
+.docs-hero-lead {
+  margin: 0 0 22px;
+  max-width: 66ch;
+  color: var(--text-secondary);
+  font-size: 1.02rem;
+}
+
+.docs-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.docs-hero-spec-card {
+  background: var(--docs-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 18px 20px;
+  box-shadow: var(--shadow-card);
+  display: grid;
+  gap: 10px;
+}
+
+.docs-hero-spec-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.docs-spec-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.85rem;
+}
+
+.docs-spec-kv span:first-child {
+  color: var(--text-secondary);
+}
+
+.docs-spec-kv strong {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--text-primary);
+  text-align: right;
+}
+
+.docs-spec-kv strong.accent-emerald {
+  color: var(--docs-emerald);
+}
+
+.docs-spec-kv strong.accent-amber {
+  color: #FCD34D;
+}
+
+/* ==========================================================================
+   Main Two-Column Docs Shell & Sticky TOC Rail
+   ========================================================================== */
+
+.docs-shell {
+  padding: 40px 0 84px;
+}
+
+.docs-layout {
+  display: grid;
+  grid-template-columns: var(--docs-sidebar-width) minmax(0, 1fr);
+  gap: 34px;
+  align-items: start;
+}
+
+.docs-toc-rail {
+  position: sticky;
+  top: 88px;
+  display: grid;
+  gap: 16px;
+  max-height: calc(100vh - 108px);
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.docs-toc-card {
+  background: var(--docs-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  box-shadow: var(--shadow-card);
+}
+
+.docs-toc-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  margin: 0 0 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.docs-toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.docs-toc-link {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  font-size: 0.86rem;
+  font-weight: 500;
+  line-height: 1.35;
+  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.docs-toc-link:hover {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-primary);
+}
+
+.docs-toc-link.is-active {
+  background: var(--docs-emerald-dim);
+  border-color: rgba(38, 224, 127, 0.36);
+  color: var(--text-primary);
+}
+
+.docs-toc-num {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.docs-toc-link.is-active .docs-toc-num {
+  color: var(--docs-emerald);
+}
+
+.docs-rail-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  font-size: 0.86rem;
+}
+
+.docs-rail-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.docs-rail-links a:hover {
+  color: var(--docs-cyan);
+}
+
+/* Mobile TOC (hidden on desktop) */
+.docs-mobile-toc {
+  display: none;
+  margin-bottom: 24px;
+  background: var(--docs-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.docs-mobile-toc summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-primary);
+}
+
+.docs-mobile-toc summary::-webkit-details-marker {
+  display: none;
+}
+
+.docs-mobile-toc summary::after {
+  content: "+";
+  color: var(--docs-cyan);
+  font-size: 1rem;
+}
+
+.docs-mobile-toc[open] summary::after {
+  content: "-";
+}
+
+.docs-mobile-toc .docs-toc-list {
+  padding: 6px 12px 14px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* ==========================================================================
+   Main Documentation Content & Chapter Cards
+   ========================================================================== */
+
+.docs-content {
+  display: grid;
+  gap: 32px;
+  min-width: 0;
+}
+
+.docs-chapter {
+  scroll-margin-top: 88px;
+  background: var(--docs-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 32px;
+  box-shadow: var(--shadow-card);
+  display: grid;
+  gap: 22px;
+}
+
+.chapter-header {
+  display: grid;
+  gap: 10px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.chapter-eyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.chapter-num {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--docs-emerald);
+}
+
+.docs-chapter h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.45rem, 2.3vw, 1.92rem);
+  line-height: 1.18;
+  letter-spacing: -0.024em;
+  color: var(--text-primary);
+}
+
+.docs-chapter h3 {
+  margin: 6px 0 0;
+  font-family: var(--font-display);
+  font-size: 1.12rem;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.chapter-summary {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.96rem;
+}
+
+.docs-chapter p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.94rem;
+  line-height: 1.65;
+}
+
+.docs-chapter strong {
+  color: var(--text-primary);
+}
+
+.docs-chapter code:not(pre code) {
+  font-size: 0.83rem;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--docs-surface-alt);
+  border: 1px solid var(--border-hairline);
+  color: var(--docs-cyan);
+  word-break: break-word;
+}
+
+.docs-list {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 0.93rem;
+}
+
+.docs-list li::marker {
+  color: var(--docs-emerald);
+}
+
+/* ==========================================================================
+   Hardware UI Control Tokens & Keycaps
+   ========================================================================== */
+
+.ui-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.11);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #E0F2FE;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.ui-label-emerald {
+  background: var(--docs-emerald-dim);
+  border-color: rgba(38, 224, 127, 0.38);
+  color: #A7F3D0;
+}
+
+.ui-label-amber {
+  background: var(--accent-amber-dim);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #FDE68A;
+}
+
+.ui-label-coral {
+  background: var(--docs-coral-dim);
+  border-color: rgba(244, 63, 94, 0.42);
+  color: #FECDD3;
+}
+
+kbd,
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #171C27;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   Numbered Tutorial Steps
+   ========================================================================== */
+
+.tutorial-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.tutorial-step {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 14px;
+  padding: 15px 16px;
+  border-radius: var(--radius-md);
+  background: var(--docs-surface-alt);
+  border: 1px solid var(--border-hairline);
+  align-items: start;
+}
+
+.tutorial-step-num {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  background: var(--docs-emerald-dim);
+  border: 1px solid rgba(38, 224, 127, 0.42);
+  color: var(--docs-emerald);
+}
+
+.tutorial-step-body {
+  display: grid;
+  gap: 5px;
+}
+
+.tutorial-step-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tutorial-step-body p {
+  font-size: 0.9rem;
+}
+
+/* ==========================================================================
+   Verified Screenshot Figures & Click-to-Zoom Frame
+   ========================================================================== */
+
+.shot-figure {
+  margin: 0;
+  background: #090C11;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.shot-figure-dialog {
+  width: 100%;
+  max-width: 682px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.shot-figure:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25), 0 18px 42px rgba(0, 0, 0, 0.55);
+}
+
+.shot-bezel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  background: #0F131C;
+  border-bottom: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.shot-bezel-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.shot-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.shot-dots span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.shot-dots span:nth-child(1) { background: rgba(244, 63, 94, 0.75); }
+.shot-dots span:nth-child(2) { background: rgba(245, 158, 11, 0.75); }
+.shot-dots span:nth-child(3) { background: rgba(38, 224, 127, 0.75); }
+
+.shot-bezel-title {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shot-zoom-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--docs-cyan);
+  flex-shrink: 0;
+}
+
+.shot-trigger {
+  display: block;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: #07090D;
+  cursor: zoom-in;
+  position: relative;
+  text-align: left;
+}
+
+.shot-trigger img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.shot-caption {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-hairline);
+  background: #0E121A;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.shot-caption strong {
+  color: var(--text-primary);
+}
+
+/* ==========================================================================
+   Code Console Blocks (Wired to app.js [data-copy-target])
+   ========================================================================== */
+
+.code-console {
+  background: #090C11;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.code-console-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  background: #0F131C;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.code-console-label {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.code-console pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: var(--docs-cyan);
+}
+
+.code-console pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  white-space: pre;
+}
+
+/* ==========================================================================
+   Data Tables (System Requirements, Conditioning, Engines, Shortcuts)
+   ========================================================================== */
+
+.docs-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--docs-surface-alt);
+}
+
+.docs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+  text-align: left;
+}
+
+.docs-table thead th {
+  padding: 11px 14px;
+  background: #0F141D;
+  border-bottom: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.docs-table tbody td {
+  padding: 11px 14px;
+  border-bottom: 1px solid rgba(37, 43, 59, 0.72);
+  color: var(--text-secondary);
+  vertical-align: top;
+}
+
+.docs-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.docs-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.docs-table tbody td strong {
+  color: var(--text-primary);
+}
+
+/* ==========================================================================
+   Two-Up Info Grids & Studio Callouts
+   ========================================================================== */
+
+.docs-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.docs-mini-card {
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--docs-surface-alt);
+  border: 1px solid var(--border-hairline);
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+
+.docs-mini-card h3 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.docs-mini-card p {
+  font-size: 0.88rem;
+}
+
+.docs-callout {
+  padding: 15px 18px;
+  border-radius: var(--radius-md);
+  background: var(--docs-surface-alt);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--docs-cyan);
+  display: grid;
+  gap: 6px;
+}
+
+.docs-callout-emerald {
+  border-left-color: var(--docs-emerald);
+  background: rgba(38, 224, 127, 0.05);
+}
+
+.docs-callout-amber {
+  border-left-color: var(--docs-amber);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.docs-callout-coral {
+  border-left-color: var(--docs-coral);
+  background: rgba(244, 63, 94, 0.06);
+}
+
+.docs-callout-title {
+  font-family: var(--font-display);
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.docs-callout p {
+  font-size: 0.89rem;
+}
+
+/* ==========================================================================
+   16-Pad MPC QWERTY Reference Grid (Bank A verified from MpcPadSampler.cpp)
+   ========================================================================== */
+
+.pad-map-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pad-map-cell {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: #0F141E;
+  border: 1px solid var(--border-hairline);
+  display: grid;
+  gap: 4px;
+}
+
+.pad-map-cell.row-top { border-top: 2px solid var(--docs-cyan); }
+.pad-map-cell.row-mid-hi { border-top: 2px solid var(--docs-amber); }
+.pad-map-cell.row-mid-lo { border-top: 2px solid var(--docs-emerald); }
+.pad-map-cell.row-bot { border-top: 2px solid var(--docs-coral); }
+
+.pad-map-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.pad-map-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pad-map-midi {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Macro Strip Reference Pills
+   ========================================================================== */
+
+.macro-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.macro-pill-card {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--docs-surface-alt);
+  border: 1px solid var(--border-hairline);
+  display: grid;
+  gap: 4px;
+}
+
+.macro-pill-name {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--docs-emerald);
+}
+
+.macro-pill-desc {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+/* ==========================================================================
+   Accessible Screenshot Lightbox Modal
+   ========================================================================== */
+
+.docs-lightbox[hidden] {
+  display: none;
+}
+
+.docs-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 7, 11, 0.92);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.docs-lightbox-panel {
+  width: 100%;
+  max-width: min(95vw, 1680px);
+  max-height: 94vh;
+  background: #0D1118;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.75);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.docs-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 18px;
+  background: #12161E;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.docs-lightbox-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.docs-lightbox-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.docs-lightbox-dim {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--docs-cyan);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-cyan-dim);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.docs-lightbox-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: #07090D;
+}
+
+.docs-lightbox-stage img {
+  max-width: 100%;
+  max-height: 76vh;
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+}
+
+.docs-lightbox-caption {
+  padding: 12px 18px;
+  background: #12161E;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
+
+body.lightbox-open {
+  overflow: hidden;
+}
+
+/* ==========================================================================
+   Responsive Breakpoints
+   ========================================================================== */
+
+@media (max-width: 1080px) {
+  .docs-hero-inner {
+    grid-template-columns: 1fr;
+  }
+
+  .docs-layout {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+
+  .docs-toc-rail {
+    display: none;
+  }
+
+  .docs-mobile-toc {
+    display: block;
+  }
+}
+
+@media (max-width: 768px) {
+  .docs-hero {
+    padding: 40px 0 32px;
+  }
+
+  .docs-chapter {
+    padding: 22px 18px;
+  }
+
+  .docs-two-col {
+    grid-template-columns: 1fr;
+  }
+
+  .pad-map-grid,
+  .macro-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tutorial-step {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .docs-lightbox {
+    padding: 10px;
+  }
+}

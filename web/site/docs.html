@@ -1,0 +1,1580 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Documentation &amp; Studio Tutorials — Apollo by LikuLabs</title>
+  <meta name="description" content="Official Apollo by LikuLabs user guide and visual step-by-step tutorials: Windows installation, SHA-256 verification, Apollo Pro activation, 12.7 GB Offline AI Model Pack, Arrange &amp; Mixer, Piano Roll, ACE-Step Neural Stems, 16-Pad MPC Chopper, Synth &amp; FX Rack, Auto-Updater, and verified keyboard shortcuts." />
+  <meta name="theme-color" content="#0B0D11" />
+  <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="docs.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand-link" href="index.html" aria-label="Apollo by LikuLabs Home">
+        <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="34" height="34" />
+        <span class="brand-wordmark">
+          <span class="brand-name">Apollo</span>
+          <span class="brand-sub">by LikuLabs</span>
+        </span>
+      </a>
+
+      <nav aria-label="Primary Navigation">
+        <ul class="nav-links" data-nav-links>
+          <li><a href="index.html#features">Features</a></li>
+          <li><a href="index.html#pricing">Bundles &amp; Pricing</a></li>
+          <li><a href="index.html#requirements">Requirements</a></li>
+          <li><a href="index.html#download">Downloads</a></li>
+          <li><a href="docs.html" aria-current="page">Docs</a></li>
+          <li><a href="support.html">Support</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-primary btn-sm" href="https://apollo-license-api.liku408.workers.dev/v1/downloads/core" data-core-download>Download Core Free</a>
+        <button class="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" data-nav-toggle>
+          <span aria-hidden="true">&#9776;</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Documentation Hero -->
+    <section class="docs-hero" id="top">
+      <div class="container docs-hero-inner">
+        <div>
+          <div class="docs-hero-badges">
+            <span class="pill pill-emerald">
+              <span class="led-dot led-emerald" aria-hidden="true"></span>
+              Apollo Desktop Manual &middot; <span data-release-version>v1.0.0</span>
+            </span>
+            <span class="pill pill-cyan">Windows 10 / 11 64-Bit</span>
+          </div>
+          <h1>Apollo Studio Documentation &amp; Visual Tutorials</h1>
+          <p class="docs-hero-lead">
+            Step-by-step walkthroughs grounded in Apollo&rsquo;s native C++/JUCE workstation &mdash; from SHA-256
+            verified installation and Bundle 2 offline model setup to multi-track mixing, on-device ACE-Step neural
+            stems, 16-Pad MPC chopping, sound design, and studio export.
+          </p>
+          <div class="docs-hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Start Quick Setup</a>
+            <a class="btn btn-secondary" href="#tutorial-first-song">Tutorial 1: First Track</a>
+            <a class="btn btn-ghost" href="#shortcuts-export">Shortcuts Cheat Sheet</a>
+          </div>
+        </div>
+
+        <aside class="docs-hero-spec-card" aria-label="Verified v1.0.0 release specs">
+          <div class="docs-hero-spec-title">
+            <span>Verified Release Specs</span>
+            <span data-release-version>v1.0.0</span>
+          </div>
+          <div class="docs-spec-kv">
+            <span>Bundle 1 Core Download</span>
+            <strong class="accent-emerald" data-core-size>162 MB</strong>
+          </div>
+          <div class="docs-spec-kv">
+            <span>Bundle 1 Installed Footprint</span>
+            <strong data-core-installed-size>350 MB</strong>
+          </div>
+          <div class="docs-spec-kv">
+            <span>Bundle 2 Offline Model Pack</span>
+            <strong class="accent-amber" data-model-pack-size>12.7 GB</strong>
+          </div>
+          <div class="docs-spec-kv">
+            <span>Pro Seats &amp; Offline Grace</span>
+            <strong>3 Windows PCs &middot; 30 Days</strong>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Main Documentation Shell -->
+    <section class="docs-shell">
+      <div class="container">
+        <!-- Mobile / Tablet Collapsible TOC -->
+        <details class="docs-mobile-toc" data-mobile-toc>
+          <summary>Jump to Chapter (01 &ndash; 08)</summary>
+          <ol class="docs-toc-list">
+            <li><a class="docs-toc-link" href="#quickstart"><span class="docs-toc-num">01</span>Quick Start &amp; Installation</a></li>
+            <li><a class="docs-toc-link" href="#activation-models"><span class="docs-toc-num">02</span>Pro Activation &amp; Model Pack</a></li>
+            <li><a class="docs-toc-link" href="#tutorial-first-song"><span class="docs-toc-num">03</span>Tutorial 1: Compose &amp; Master</a></li>
+            <li><a class="docs-toc-link" href="#tutorial-mixer-recording"><span class="docs-toc-num">04</span>Tutorial 2: Mixer, Piano Roll &amp; Rec</a></li>
+            <li><a class="docs-toc-link" href="#tutorial-stems-mpc"><span class="docs-toc-num">05</span>Tutorial 3: Neural Stems &amp; 16 Pads</a></li>
+            <li><a class="docs-toc-link" href="#tutorial-synth-fx"><span class="docs-toc-num">06</span>Tutorial 4: Synth Suite &amp; FX Rack</a></li>
+            <li><a class="docs-toc-link" href="#auto-updater"><span class="docs-toc-num">07</span>SHA-256 Auto-Updater &amp; Upgrades</a></li>
+            <li><a class="docs-toc-link" href="#shortcuts-export"><span class="docs-toc-num">08</span>Exporting, Shortcuts &amp; Support</a></li>
+          </ol>
+        </details>
+
+        <div class="docs-layout">
+          <!-- Sticky Desktop Sidebar TOC -->
+          <aside class="docs-toc-rail" aria-label="Documentation Table of Contents">
+            <nav class="docs-toc-card" aria-label="Chapters">
+              <div class="docs-toc-heading">
+                <span>Chapters</span>
+                <span>01&ndash;08</span>
+              </div>
+              <ol class="docs-toc-list" data-docs-toc>
+                <li><a class="docs-toc-link is-active" href="#quickstart" data-toc-link="quickstart"><span class="docs-toc-num">01</span>Quick Start &amp; Installation</a></li>
+                <li><a class="docs-toc-link" href="#activation-models" data-toc-link="activation-models"><span class="docs-toc-num">02</span>Pro Activation &amp; Model Pack</a></li>
+                <li><a class="docs-toc-link" href="#tutorial-first-song" data-toc-link="tutorial-first-song"><span class="docs-toc-num">03</span>Tutorial 1: Compose &amp; Master</a></li>
+                <li><a class="docs-toc-link" href="#tutorial-mixer-recording" data-toc-link="tutorial-mixer-recording"><span class="docs-toc-num">04</span>Tutorial 2: Mixer, Piano Roll &amp; Rec</a></li>
+                <li><a class="docs-toc-link" href="#tutorial-stems-mpc" data-toc-link="tutorial-stems-mpc"><span class="docs-toc-num">05</span>Tutorial 3: Neural Stems &amp; 16 Pads</a></li>
+                <li><a class="docs-toc-link" href="#tutorial-synth-fx" data-toc-link="tutorial-synth-fx"><span class="docs-toc-num">06</span>Tutorial 4: Synth Suite &amp; FX Rack</a></li>
+                <li><a class="docs-toc-link" href="#auto-updater" data-toc-link="auto-updater"><span class="docs-toc-num">07</span>SHA-256 Auto-Updater &amp; Upgrades</a></li>
+                <li><a class="docs-toc-link" href="#shortcuts-export" data-toc-link="shortcuts-export"><span class="docs-toc-num">08</span>Exporting, Shortcuts &amp; Support</a></li>
+              </ol>
+            </nav>
+
+            <div class="docs-toc-card">
+              <div class="docs-toc-heading">
+                <span>Studio Resources</span>
+              </div>
+              <ul class="docs-rail-links">
+                <li><a href="https://apollo-license-api.liku408.workers.dev/v1/downloads/core" data-core-download>Download Core (<span data-core-size>162 MB</span>)</a></li>
+                <li><a href="manifest.json" data-manifest-link>SHA-256 Release Manifest</a></li>
+                <li><a href="success.html">License Activation Portal</a></li>
+                <li><a href="support.html">Support &amp; Stripe Billing Portal</a></li>
+                <li><a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a></li>
+              </ul>
+            </div>
+          </aside>
+
+          <!-- Main Documentation Chapters -->
+          <div class="docs-content">
+
+            <!-- ============================================================
+                 CHAPTER 1: QUICK START & INSTALLATION
+                 ============================================================ -->
+            <section class="docs-chapter" id="quickstart">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 01</span>
+                  <span class="pill pill-emerald">Bundle 1 &middot; Core DAW</span>
+                </div>
+                <h2>Quick Start &amp; Installation</h2>
+                <p class="chapter-summary">
+                  Install Apollo Core in under two minutes with a zero-admin per-user Windows installer, verify the
+                  SHA-256 checksum, and confirm your audio device before loading your first project.
+                </p>
+              </header>
+
+              <p>
+                Apollo splits its footprint into two clean bundles so you never have to download gigabytes of neural
+                weights just to open the DAW. <strong>Bundle 1 (Apollo Core)</strong> is a self-contained
+                <strong data-core-size>162 MB</strong> download (<code>169,947,640</code> bytes) that expands to
+                <strong data-core-installed-size>350 MB</strong> installed (<code>366,525,350</code> bytes) &mdash;
+                bundling <code>Apollo.exe</code>, a clean portable Python 3.13 backend, FluidSynth,
+                <code>FluidR3_GM.sf2</code>, native synth &amp; DSP FX engines, and MPC tooling. The optional
+                <strong>Bundle 2 (Offline AI Model Pack)</strong> adds <strong data-model-pack-size>12.7 GB</strong>
+                (<code>13,597,961,601</code> bytes; 20 GB free SSD recommended) for 100% local Gemma 4 and ACE-Step v1
+                stems.
+              </p>
+
+              <h3>System Requirements Summary</h3>
+              <div class="docs-table-wrap">
+                <table class="docs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Spec</th>
+                      <th scope="col">Bundle 1 &mdash; Apollo Core (Free)</th>
+                      <th scope="col">Bundle 2 &mdash; Offline AI Model Pack (Pro / Founder)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Download / Disk</strong></td>
+                      <td><strong>162 MB</strong> installer (<code>169,947,640</code> B) / <strong>350 MB</strong> installed (<code>366,525,350</code> B)</td>
+                      <td><strong>12.7 GB</strong> archive (<code>13,597,961,601</code> B; <code>ace-step-v1</code> ~7.9 GB + <code>Gemma 4</code> ~5.1 GB) / <strong>20 GB free SSD</strong> recommended</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Operating System</strong></td>
+                      <td colspan="2"><strong>Windows 10 (21H2+)</strong> or <strong>Windows 11 (64-bit x64)</strong></td>
+                    </tr>
+                    <tr>
+                      <td><strong>CPU</strong></td>
+                      <td>4-core x64 processor (Intel Core i5 / AMD Ryzen 5 or newer)</td>
+                      <td>6-core+ x64 processor recommended for smooth DAW + local model sessions</td>
+                    </tr>
+                    <tr>
+                      <td><strong>System RAM</strong></td>
+                      <td><strong>8 GB</strong> minimum / <strong>16 GB</strong> recommended</td>
+                      <td><strong>16 GB</strong> minimum / <strong>32 GB</strong> recommended</td>
+                    </tr>
+                    <tr>
+                      <td><strong>GPU / VRAM</strong></td>
+                      <td><strong>Not required</strong> (integrated or discrete graphics; ACP CLI or BYOK Producer Agent)</td>
+                      <td><strong>NVIDIA RTX 8 GB VRAM</strong> minimum / <strong>RTX 3080 (10&ndash;12+ GB VRAM)</strong> recommended with CUDA 12.x drivers</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Audio Interface</strong></td>
+                      <td colspan="2">Built-in <strong>Windows WASAPI</strong> (including Loopback sampling) or <strong>ASIO</strong> interface configured via <span class="ui-label">Audio</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <h3>Step-by-Step Windows Installation</h3>
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Download <code data-core-filename>ApolloSetup-v1.0.0.exe</code></h4>
+                    <p>
+                      Grab the official Bundle 1 installer directly from the LikuLabs CDN via the
+                      <a href="https://apollo-license-api.liku408.workers.dev/v1/downloads/core" data-core-download>Core Download link</a>
+                      (<span data-core-size>162 MB</span>). No account or credit card is needed.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Verify the SHA-256 Checksum in PowerShell</h4>
+                    <p>
+                      Before running the executable, confirm the file matches our published
+                      <a href="manifest.json" data-manifest-link>SHA-256 release manifest</a>:
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <div class="code-console">
+                <div class="code-console-head">
+                  <span class="code-console-label">PowerShell &mdash; Verify Bundle 1 Installer SHA-256</span>
+                  <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-core-hash-cmd">Copy</button>
+                </div>
+                <pre><code id="docs-core-hash-cmd" data-hash-cmd>Get-FileHash .\ApolloSetup-v1.0.0.exe -Algorithm SHA256</code></pre>
+              </div>
+
+              <div class="hash-box">
+                <div>
+                  <div style="font-size: 0.68rem; color: var(--text-muted); text-transform: uppercase;">
+                    Expected v1.0.0 SHA-256 (<span data-manifest-status>Live /v1/manifest</span>)
+                  </div>
+                  <code id="docs-core-sha256-val" data-core-sha256>3bbbc17dd57370898a4575326550a034343ec69ccf1db1d9a9132567bb5577b4</code>
+                </div>
+                <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-core-sha256-val">Copy Hash</button>
+              </div>
+
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Complete Zero-Admin Per-User Setup</h4>
+                    <p>
+                      Run <code>ApolloSetup-v1.0.0.exe</code>. The Inno Setup wizard defaults to a
+                      <strong>per-user install</strong> (<code>PrivilegesRequired=lowest</code>, installing into
+                      <code>%LOCALAPPDATA%\Programs\LikuLabs\Apollo</code>) so no Windows UAC administrator prompt is
+                      required. You may optionally choose desktop shortcut creation and <code>.apollo</code> file
+                      association. Uninstalling or upgrading always preserves your user data under
+                      <code>%USERPROFILE%\.apollo\</code>.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">4</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Verify Audio Output &amp; Explore the Workspace</h4>
+                    <p>
+                      Launch <strong>Apollo</strong>. Click <span class="ui-label">Audio</span> in the top transport bar
+                      to select your WASAPI or ASIO device, and optionally toggle <span class="ui-label">Test Tone</span>
+                      to verify monitoring. Across the top workspace bar you will see all six core studio views &mdash;
+                      <span class="ui-label">Arrange</span>, <span class="ui-label">Piano Roll</span>,
+                      <span class="ui-label">Waveform</span>, <span class="ui-label">Spectrum</span>,
+                      <span class="ui-label">Files</span>, and <span class="ui-label">Browser</span> &mdash; alongside
+                      <span class="ui-label ui-label-emerald">+ Stem</span>, the <span class="ui-label">Tools</span>
+                      menu, and the Producer Agent <span class="ui-label">Settings</span> button.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <div class="docs-callout docs-callout-amber" role="note">
+                <div class="docs-callout-title">Windows Defender SmartScreen Guide</div>
+                <p>
+                  Because Apollo v1.0.0 is an independent LikuLabs release, Microsoft Defender SmartScreen may display
+                  a blue <em>&ldquo;Windows protected your PC&rdquo;</em> screen on first launch while signing
+                  reputation builds. After confirming your <code>Get-FileHash</code> output matches
+                  <a href="manifest.json" data-manifest-link>manifest.json</a>, click <strong>More info</strong> and
+                  then <strong>Run anyway</strong>.
+                </p>
+              </div>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 2: APOLLO PRO ACTIVATION & BUNDLE 2 MODEL PACK
+                 ============================================================ -->
+            <section class="docs-chapter" id="activation-models">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 02</span>
+                  <span class="pill pill-amber">Pro License &amp; 12.7 GB Offline Models</span>
+                </div>
+                <h2>Apollo Pro Activation &amp; Bundle 2 Offline AI Model Pack</h2>
+                <p class="chapter-summary">
+                  Activate your <code>APOLLO-PRO</code> or <code>APOLLO-FND</code> license across up to 3 Windows PCs,
+                  manage 30-day offline grace tokens, download the resumable 12.7 GB model pack, and choose between
+                  Local Gemma 4, ACP CLI, or BYOK providers.
+                </p>
+              </header>
+
+              <figure class="shot-figure shot-figure-dialog" data-shot-id="settings-license-updater">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Producer Agent Settings: License Activation, Auto-Updater &amp; BYOK</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Producer Agent Settings: License Activation, Auto-Updater &amp; BYOK">
+                  <img
+                    src="assets/docs/06-settings-license-updater.png"
+                    width="680"
+                    height="560"
+                    alt="Apollo Producer Agent Settings Providers &amp; Auth tab displaying Plan Tier Pro (Ad-Free), placeholder License Key APOLLO-PRO-XXXX-XXXX-XXXX with Activate, Deactivate PC, and Upgrade buttons, 3-device offline grace status, SHA-256 Check Updates and Install Update controls, BYOK API key slots, and green Apollo is up to date status."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>Producer Agent Settings (Providers &amp; Auth):</strong> Pro tier license activation, 3-PC
+                  seat management with 30-day offline grace, built-in SHA-256 auto-updater controls, and OS Credential
+                  Manager BYOK API key slots.
+                </figcaption>
+              </figure>
+
+              <h3>1. Activate Your License Key &amp; Manage 3 PC Seats</h3>
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Open <span class="ui-label">Settings</span> &rarr; <span class="ui-label">Providers &amp; Auth</span></h4>
+                    <p>
+                      Click <span class="ui-label">Settings</span> in the left Producer Agent sidebar, then scroll to
+                      the <strong>Apollo Plan, API Credits &amp; Sponsors</strong> card at the top of the
+                      <span class="ui-label">Providers &amp; Auth</span> tab.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Paste Key &amp; Click <span class="ui-label ui-label-emerald">Activate</span></h4>
+                    <p>
+                      Paste your minted key (<code>APOLLO-PRO-XXXX-XXXX-XXXX</code> or
+                      <code>APOLLO-FND-XXXX-XXXX-XXXX</code>) into the <strong>License Key:</strong> input and press
+                      <kbd>Enter</kbd> or click <span class="ui-label ui-label-emerald">Activate</span>. Apollo
+                      immediately disables Core sponsor wait cards and writes a cryptographically signed
+                      <strong>30-day offline grace token</strong> to <code>~/.apollo/license_token.json</code>
+                      (<code>%USERPROFILE%\.apollo\license_token.json</code>).
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Move a Seat Anytime with <span class="ui-label">Deactivate PC</span></h4>
+                    <p>
+                      Each paid license covers up to <strong>3 active Windows PCs</strong>. To transfer a seat to a new
+                      machine, click <span class="ui-label">Deactivate PC</span> on an older machine &mdash; the seat
+                      releases immediately and Apollo reverts cleanly to Core Free on that PC. If an old PC is lost or
+                      wiped, email <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a> for a seat reset.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <h3>2. Resumable Download &amp; Extraction of Bundle 2 (<span data-model-pack-size>12.7 GB</span>)</h3>
+              <p>
+                Bundle 2 (<code data-model-pack-filename>Apollo-Offline-Models-v1.0.0.zip</code>,
+                <code>13,597,961,601</code> bytes) is served over an authenticated HTTP <code>Range</code>-capable CDN
+                endpoint so large downloads can pause and resume safely across network drops. Replace the placeholder
+                key below with your own Pro or Founder key:
+              </p>
+
+              <div class="code-console">
+                <div class="code-console-head">
+                  <span class="code-console-label">Windows Command Prompt / PowerShell &mdash; Resumable Bundle 2 Download</span>
+                  <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-model-curl-cmd">Copy</button>
+                </div>
+                <pre><code id="docs-model-curl-cmd">curl.exe -L -C - -H "X-Apollo-License-Key: APOLLO-PRO-XXXX-XXXX-XXXX" -o Apollo-Offline-Models-v1.0.0.zip "https://apollo-license-api.liku408.workers.dev/v1/downloads/model-pack"</code></pre>
+              </div>
+
+              <div class="code-console">
+                <div class="code-console-head">
+                  <span class="code-console-label">PowerShell &mdash; Verify Model Pack SHA-256 &amp; Extract to ~/.apollo/models/</span>
+                  <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-model-verify-cmd">Copy</button>
+                </div>
+                <pre><code id="docs-model-verify-cmd">Get-FileHash .\Apollo-Offline-Models-v1.0.0.zip -Algorithm SHA256
+Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:USERPROFILE\.apollo\models" -Force</code></pre>
+              </div>
+
+              <div class="hash-box">
+                <div>
+                  <div style="font-size: 0.68rem; color: var(--text-muted); text-transform: uppercase;">Expected Model Pack v1.0.0 SHA-256</div>
+                  <code id="docs-model-sha256-val" data-model-pack-sha256>34b8b7194941b99654728a200b326923db29736c46bf3827ec626b2d30ba7348</code>
+                </div>
+                <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-model-sha256-val">Copy Hash</button>
+              </div>
+
+              <p>
+                Want to keep the 12.7 GB weights on a secondary NVMe drive? In
+                <strong>Settings &rarr; Providers &amp; Auth &rarr; Local Model Storage &amp; Tiers</strong>, click
+                <span class="ui-label">Browse...</span> next to <strong>Models Folder:</strong>, pick your SSD folder,
+                and click <span class="ui-label ui-label-emerald">Save Model Storage</span>.
+              </p>
+
+              <h3>3. Choose Your Producer Agent Backend: Local Gemma 4 vs. ACP vs. BYOK</h3>
+              <div class="docs-table-wrap">
+                <table class="docs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Mode</th>
+                      <th scope="col">Where to Configure</th>
+                      <th scope="col">Best For</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Local Gemma 4 (GGUF)</strong></td>
+                      <td><code>Local Model Storage &amp; Tiers</code> &mdash; choose <code>Local Standard (E4B ~5 GB)</code> or <code>Local Pro (26B ~17 GB, 24GB+ VRAM)</code></td>
+                      <td>100% offline, zero per-token API spend, private air-gapped studio sessions via bundled <code>llama.cpp</code> runtime.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>ACP (Agent Client Protocol)</strong></td>
+                      <td><code>ACP Registry &amp; Custom ACP Stdio Host</code> &mdash; select an installed CLI agent, click <span class="ui-label">Sign In</span> / <span class="ui-label">Test</span></td>
+                      <td>Routing Apollo DAW tool calls through your existing local coding/producer CLI agents with zero extra API keys.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>BYOK (Bring Your Own Key)</strong></td>
+                      <td><code>Add BYOK / Remote Model Instance</code> &mdash; presets for <code>Gemini AI Studio</code>, <code>Anthropic Claude</code>, <code>OpenAI</code>, or <code>OpenAI-Compatible / Remote</code> (<span class="ui-label">Save Key</span> + <span class="ui-label">Test</span>)</td>
+                      <td>Direct frontier model access on any tier (including Core Free). Keys stay local on your PC and never touch LikuLabs servers.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 3: TUTORIAL 1 — COMPOSE & MASTER YOUR FIRST TRACK
+                 ============================================================ -->
+            <section class="docs-chapter" id="tutorial-first-song">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 03 &middot; Tutorial 1</span>
+                  <span class="pill pill-emerald">Arrange &amp; Producer Agent</span>
+                </div>
+                <h2>Tutorial 1: Compose &amp; Master Your First Full Track</h2>
+                <p class="chapter-summary">
+                  Go from a single studio prompt to an editable multi-track arrangement, switch between Master WAV
+                  reference and Live Mix, and surgically regenerate specific bar ranges.
+                </p>
+              </header>
+
+              <figure class="shot-figure" data-shot-id="arrange-workspace">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Apollo Desktop Studio Arrange Workspace</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Apollo Desktop Studio Arrange Workspace">
+                  <img
+                    src="assets/docs/01-arrange-workspace.png"
+                    width="1600"
+                    height="920"
+                    alt="Apollo Desktop Arrange view showing transport controls at 84 BPM, the Producer Agent sidebar with a completed Neo-Soul generation, five color-coded MIDI tracks plus a Neural Brass audio stem, Master WAV and Follow toggles, and the bottom Analog synth strip."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>Apollo Desktop Studio Arrange Workspace:</strong> Full workspace with Transport, Producer
+                  Agent sidebar, multi-track MIDI &amp; Neural Stem arrangement lanes, Master WAV/Follow toggles, and
+                  the live Analog Synth Strip.
+                </figcaption>
+              </figure>
+
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Set Genre, Role-Slot <span class="ui-label">Mix</span>, BPM &amp; Duration</h4>
+                    <p>
+                      In the left Producer Agent sidebar, pick a starting genre or click <span class="ui-label">Mix</span>
+                      to blend genres by role slot (<strong>Base</strong>, <strong>Rhythm</strong>,
+                      <strong>Harmony</strong>, <strong>Bass</strong>, <strong>Lead</strong>, and <strong>Mix</strong>
+                      targets). Dial in your target <strong>BPM</strong> (40&ndash;240 BPM) in the transport bar and set
+                      <strong>Duration</strong> in the prompt panel. Use <span class="ui-label">Exclude</span> if you
+                      want to enter a negative prompt (instruments or textures to avoid).
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Draft with <span class="ui-label">Ask Agent</span> or Render Directly with <span class="ui-label ui-label-emerald">Generate</span></h4>
+                    <p>
+                      Type your musical direction into the prompt box &mdash; for example, <em>&ldquo;92 BPM soulful
+                      boom-bap in C minor with warm Rhodes chords, dusty swing drums, and deep sub bass.&rdquo;</em>
+                      Click <span class="ui-label">Ask Agent</span> to collaborate conversationally and let the Producer
+                      Agent invoke structured DAW tools, or click <span class="ui-label ui-label-emerald">Generate</span>
+                      (or press <kbd>Enter</kbd>) to render a complete multi-track session immediately. Use
+                      <span class="ui-label">Threads</span> to start new creative threads or toggle
+                      <em>Vocal Pocket Mode</em>, and <span class="ui-label">History</span> to recall past prompts.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Inspect Arrange Lanes &amp; Toggle <span class="ui-label">Master WAV</span> vs. <span class="ui-label ui-label-emerald">Live Mix</span></h4>
+                    <p>
+                      Once rendered, every instrument populates its own lane in the <span class="ui-label">Arrange</span>
+                      tab. Press <kbd>Space</kbd> to audition, toggle <span class="ui-label">Follow</span> to track the
+                      playhead automatically, and use <span class="ui-label">Expand All</span> or
+                      <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> to zoom.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <div class="docs-callout docs-callout-emerald" role="note">
+                <div class="docs-callout-title">Understanding Master WAV vs. Live Mix</div>
+                <p>
+                  <span class="ui-label">Master WAV</span> plays the backend&rsquo;s offline-mastered reference bounce
+                  for fast listening. Switch to <span class="ui-label ui-label-emerald">Live Mix</span> whenever you
+                  adjust per-track faders, pan, Mute/Solo, Aux Sends, synth macros, or real-time insert FX &mdash;
+                  Apollo automatically switches into Live Mix the moment you edit live synth or mixer controls so you
+                  always hear your exact real-time mix.
+                </p>
+              </div>
+
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">4</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Surgically Re-Compose Sections with Bar-Range <span class="ui-label ui-label-amber">Regenerate</span></h4>
+                    <p>
+                      Drag across the Arrange timeline ruler to highlight a bar range (for example, Bars 9&ndash;16 for
+                      a hook lift), toggle <span class="ui-label">Loop</span> (<kbd>L</kbd>) to audition the region, and
+                      click <span class="ui-label ui-label-amber">Regenerate</span> in the Arrange toolbar. Apollo
+                      re-generates only the selected bar range while keeping surrounding sections intact, and stores
+                      alternate takes inside the <span class="ui-label">Takes</span> drawer for instant A/B comping.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 4: TUTORIAL 2 — MIXER, PIANO ROLL & RECORDING
+                 ============================================================ -->
+            <section class="docs-chapter" id="tutorial-mixer-recording">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 04 &middot; Tutorial 2</span>
+                  <span class="pill pill-cyan">Console, MIDI &amp; Live Tracking</span>
+                </div>
+                <h2>Tutorial 2: Multi-Track Mixer, Piano Roll &amp; Recording</h2>
+                <p class="chapter-summary">
+                  Balance every instrument through Apollo&rsquo;s Studio Mixer with Aux Returns and Clip metering, edit
+                  MIDI notes with precision in the Piano Roll, and track live overdubs via QWERTY, 10-Key Numpad, or
+                  hardware MIDI controllers.
+                </p>
+              </header>
+
+              <figure class="shot-figure" data-shot-id="mixer-console">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Pro Studio Mixer Console (Live Mix)</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Pro Studio Mixer Console (Live Mix)">
+                  <img
+                    src="assets/docs/02-mixer-console.png"
+                    width="1600"
+                    height="920"
+                    alt="Apollo Pro Studio Mixer open in Live Mix mode displaying five MIDI channel strips and a Neural Brass audio channel strip with volume faders, PAN, WID, REV, DLY knobs, Mute and Solo toggles, RET A Reverb, RET B Delay, and Master Bus metering."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>Pro Studio Mixer (<span class="ui-label">Tools</span> &rarr; <span class="ui-label">Mixer</span>):</strong>
+                  Docked Studio Mixer in Live Mix mode with per-track faders, PAN/WID/REV/DLY sends, Mute/Solo
+                  controls, <span class="ui-label">RET A: REV</span> / <span class="ui-label">RET B: DLY</span> Aux
+                  Returns, and the <span class="ui-label">MASTER</span> Bus meter.
+                </figcaption>
+              </figure>
+
+              <h3>Part A: Mixing Through the Studio Console</h3>
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Open <span class="ui-label">Tools</span> &rarr; <span class="ui-label">Mixer</span> &amp; Select <span class="ui-label ui-label-emerald">Live Mix</span></h4>
+                    <p>
+                      Ensure the top mixer toggle reads <span class="ui-label ui-label-emerald">Live Mix</span> (rather
+                      than <span class="ui-label">Master WAV (Ref)</span>) so every fader move, pan sweep, and aux send
+                      processes in real time.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Dial Faders, Pan, Stereo Width, Mute (<span class="ui-label ui-label-coral">M</span>) &amp; Solo (<span class="ui-label ui-label-amber">S</span>)</h4>
+                    <p>
+                      Set channel levels with each vertical fader, place instruments in the stereo field with
+                      <strong>Pan</strong> (double-click to re-center), and tighten bass or widen pads with
+                      <strong>Stereo Width</strong> (<code>0%</code> mono to <code>200%</code> wide). Use
+                      <span class="ui-label ui-label-coral">M</span> and <span class="ui-label ui-label-amber">S</span>
+                      to isolate pocket grooves, or click <span class="ui-label">FX</span> on Audio tracks to open the
+                      live insert chain.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Route <span class="ui-label">RET A: REV</span> / <span class="ui-label">RET B: DLY</span> &amp; Watch the <span class="ui-label">MASTER</span> Clip Meter</h4>
+                    <p>
+                      Feed shared studio reverb and stereo delay via each channel&rsquo;s <strong>Send A</strong> and
+                      <strong>Send B</strong> knobs (double-click any send knob to reset to <code>0%</code>). Keep an
+                      eye on the <span class="ui-label">MASTER</span> channel strip&rsquo;s stereo level meter and
+                      peak-hold readout (<span class="ui-label">-inf</span>) &mdash; click the peak-hold readout anytime
+                      to reset peak &amp; clip indicators after pulling back hot bus levels.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <figure class="shot-figure" data-shot-id="piano-roll-midi">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Piano Roll &amp; Multi-Track MIDI Editor</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Piano Roll &amp; Multi-Track MIDI Editor">
+                  <img
+                    src="assets/docs/03-piano-roll-midi.png"
+                    width="1600"
+                    height="920"
+                    alt="Apollo Piano Roll editing Studio Rhodes Mk1 Keys with labeled C3 to C6 keyboard keys, emerald MIDI chord and melody blocks, Ghost notes enabled from companion tracks, 1/8 grid snap, 16 Pads toggle, and Follow playhead controls."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>Piano Roll &amp; MIDI Editor:</strong> Studio Rhodes Mk1 (Keys) featuring labeled octave keys,
+                  1/8 grid snap, multi-track <strong>Ghost Notes</strong> overlay, and quick <strong>16 Pads</strong>
+                  handoff.
+                </figcaption>
+              </figure>
+
+              <h3>Part B: Piano Roll Editing &amp; Live / Overdub Recording</h3>
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Edit Phrasing in the <span class="ui-label">Piano Roll</span> Tab</h4>
+                    <p>
+                      Select a track from the Piano Roll&rsquo;s <strong>Track Focus</strong> dropdown and enable
+                      <strong>Ghost Notes</strong> to view chord tones from other tracks behind your active melody.
+                      Click to draw or select notes, drag note bodies to shift pitch or timing, drag any note&rsquo;s
+                      right edge to change duration, and press <kbd>Delete</kbd> or <kbd>Backspace</kbd> to clear
+                      selected notes. Zoom smoothly with <kbd>Ctrl</kbd>+<kbd>Wheel</kbd> (horizontal) and
+                      <kbd>Shift</kbd>+<kbd>Wheel</kbd> (vertical key height).
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Arm Tracks (<span class="ui-label ui-label-coral">R</span>), Set Count-In &amp; Overdub (<span class="ui-label ui-label-amber">OVR</span>)</h4>
+                    <p>
+                      On any track header, toggle <span class="ui-label ui-label-coral">R</span> to arm recording (and
+                      <span class="ui-label">I</span> for live audio input monitoring on Audio tracks). Enable
+                      <span class="ui-label ui-label-amber">OVR</span> (Overdub) when you want to layer new hi-hats,
+                      percussion, or melodic fills directly over existing takes without erasing prior notes. Toggle the
+                      Metronome Click with <kbd>C</kbd>, and click the Count-In pill (<span class="ui-label">CI</span> /
+                      <span class="ui-label">1B</span> / <span class="ui-label">2B</span>) to cycle 1-bar or 2-bar
+                      count-ins before punch-in.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Record with QWERTY Pads, Ten-Key Numpad, or Hardware MIDI</h4>
+                    <p>
+                      Open the <strong>16-Pad Sample Deck</strong> from the Piano Roll toolbar to select a connected
+                      hardware MIDI controller (or <em>All connected hardware devices</em>) and enable computer keyboard
+                      triggering (<strong>QWERTY</strong> <code>1234 / QWER / ASDF / ZXCV</code> plus
+                      <strong>Ten-Key Numpad</strong> whenever <kbd>NumLock</kbd> is <strong>OFF</strong>). Press
+                      <span class="ui-label ui-label-coral">Rec</span> (<kbd>R</kbd>) + <kbd>Space</kbd> for live
+                      real-time recording, or arm <span class="ui-label ui-label-coral">Rec</span> while stopped to
+                      step-record pad hits cleanly onto the grid.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 5: TUTORIAL 3 — NEURAL STEMS & 16-PAD MPC CHOPPER
+                 ============================================================ -->
+            <section class="docs-chapter" id="tutorial-stems-mpc">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 05 &middot; Tutorial 3</span>
+                  <span class="pill pill-coral">ACE-Step v1 &amp; MPC Workflow</span>
+                </div>
+                <h2>Tutorial 3: On-Device Neural Stems (ACE-Step) &amp; 16-Pad MPC Chopper</h2>
+                <p class="chapter-summary">
+                  Manage your local RTX GPU lifecycle with automatic idle VRAM offload, generate groove-locked ACE-Step
+                  stems via <span class="ui-label ui-label-emerald">+ Stem</span>, set click-free zero-crossing loops,
+                  and slice straight onto the 16-Pad MPC deck.
+                </p>
+              </header>
+
+              <figure class="shot-figure shot-figure-dialog" data-shot-id="neural-gpu-settings">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Local GPU (ACE-Step) Neural Stems &amp; VRAM Lifecycle Controls</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Local GPU (ACE-Step) Neural Stems &amp; VRAM Lifecycle Controls">
+                  <img
+                    src="assets/docs/07-neural-gpu-settings.png"
+                    width="680"
+                    height="560"
+                    alt="Apollo Producer Agent Settings Neural Stems card configured for Local GPU (ACE-Step) at http://127.0.0.1:8790 with model ace-step-v1, green Connected: ace-step-v1 (Apache-2.0) badge, Start GPU, Free VRAM, Stop, Open Status Page buttons, and 7 min VRAM Idle Offload selector with +10m Extend."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>On-Device Local GPU (ACE-Step v1 Apache-2.0):</strong> Live connection status,
+                  <span class="ui-label ui-label-emerald">Start GPU</span> / <span class="ui-label">Free VRAM</span> /
+                  <span class="ui-label">Stop</span> controls, and automatic <strong>VRAM Idle Offload</strong> timer.
+                </figcaption>
+              </figure>
+
+              <h3>Part A: Local GPU Server Lifecycle &amp; VRAM Management</h3>
+              <p>
+                Open <span class="ui-label">Settings</span> &rarr; <span class="ui-label">Providers &amp; Auth</span>
+                and scroll to <strong>Neural Stems (Audio-Native GPU / Colab / BYOK)</strong>. Set the backend to
+                <code>Local GPU (ACE-Step)</code> (default local endpoint <code>http://127.0.0.1:8790</code>, Model ID
+                <code>ace-step-v1</code>; Colab Tunnel and BYOK Cloud Audio API are also supported) and click
+                <span class="ui-label">Save</span>.
+              </p>
+
+              <div class="docs-two-col">
+                <div class="docs-mini-card">
+                  <h3>On-Demand GPU Controls</h3>
+                  <ul class="docs-list">
+                    <li><span class="ui-label ui-label-emerald">Start GPU</span> &mdash; launches Apollo&rsquo;s local ACE-Step server and warms weights into VRAM.</li>
+                    <li><span class="ui-label">Free VRAM</span> &mdash; immediately offloads ACE-Step weights from GPU memory while keeping the server standing by.</li>
+                    <li><span class="ui-label">Stop</span> &mdash; shuts down the Apollo-managed local GPU stem process cleanly.</li>
+                  </ul>
+                </div>
+                <div class="docs-mini-card">
+                  <h3>Automatic VRAM Idle Offload</h3>
+                  <p>
+                    Choose your preferred <strong>VRAM Idle Offload</strong> timer &mdash; <code>7 min (Default)</code>,
+                    <code>15 min</code>, <code>30 min</code>, or <code>Never</code> &mdash; so your RTX card cools down
+                    and frees VRAM automatically whenever you switch back to mixing or playing synths. Click the
+                    extend button anytime to add <strong>+10 minutes</strong> of warmth without restarting.
+                  </p>
+                </div>
+              </div>
+
+              <h3>Part B: Generating Synced Stems with <span class="ui-label ui-label-emerald">+ Stem</span></h3>
+              <p>
+                Click <span class="ui-label ui-label-emerald">+ Stem</span> in the <span class="ui-label">Arrange</span>
+                tab header to open the Neural Stem dialog. Choose a <strong>Stem Role</strong> (<code>Lead</code>,
+                <code>Strings</code>, <code>Pad</code>, <code>Brass</code>, <code>Vocal Texture</code>,
+                <code>Guitar</code>, or <code>Solo</code>), set <strong>Start Bar</strong> and
+                <strong>Length (Bars, max 32)</strong>, optionally check
+                <strong>Mute matching MIDI track when stem lands</strong>, and pick the right
+                <strong>Conditioning</strong> mode:
+              </p>
+
+              <div class="docs-table-wrap">
+                <table class="docs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Conditioning Mode</th>
+                      <th scope="col">Bed Follow Support</th>
+                      <th scope="col">When to Use</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Prompt Only</strong> <em>(Pure Target Instrument - Best Timbre)</em></td>
+                      <td>N/A (pure prompt)</td>
+                      <td>Cleanest solo timbre with zero acoustic bleed from other instruments &mdash; ideal for sample chopping or isolated melodic leads.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Drums + Bass Only</strong> <em>(Groove Lock)</em></td>
+                      <td><code>Balanced</code>, <code>Independent Timbre</code>, or <code>Tight Groove Lock</code></td>
+                      <td>Locks new guitars, horns, vocals, or strings directly to your beat&rsquo;s pocket while keeping harmonic bleed minimal.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>All Other Tracks</strong> <em>(Mutes Role)</em></td>
+                      <td><code>Balanced</code>, <code>Independent Timbre</code>, or <code>Tight Groove Lock</code></td>
+                      <td>Follows the full harmonic bed minus the target role so the new stem harmonizes closely with existing chords.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Full Current Mix</strong> <em>(Heavy Remix)</em></td>
+                      <td><code>Balanced</code>, <code>Independent Timbre</code>, or <code>Tight Groove Lock</code></td>
+                      <td>Resamples and transforms your entire current mix texture for creative remixes and layered transitions.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <figure class="shot-figure" data-shot-id="stem-studio-chopper">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Neural Stem Studio &amp; 16-Pad MPC Chopper</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Neural Stem Studio &amp; 16-Pad MPC Chopper">
+                  <img
+                    src="assets/docs/04-stem-studio-chopper.png"
+                    width="1600"
+                    height="920"
+                    alt="Apollo Neural Stem Studio showing the Neural Brass audio stem waveform with 16 numbered chop slice guides, LUFS and peak loudness readout, Audition, Loop Stem, Refine, -&gt; 16 Pads button, GAIN/NORM -16/TRIM/HPF/LPF/PAN knobs, and zero-crossing LOOP/REV/Z-Snap start and end controls."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>Neural Stem Studio &amp; 16-Pad Chopper:</strong> Neural Brass waveform sliced into 16
+                  numbered chop regions with LUFS metering, zero-crossing <span class="ui-label">Z-Snap</span> loop
+                  controls, and one-click <span class="ui-label ui-label-emerald">-&gt; 16 Pads</span> slicing.
+                </figcaption>
+              </figure>
+
+              <h3>Part C: Zero-Crossing Loop Markers &amp; Slicing onto 16 Pads</h3>
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Shape &amp; Loop Your Stem in Stem Studio</h4>
+                    <p>
+                      Select the landed stem track in <span class="ui-label">Arrange</span> to inspect it in the bottom
+                      <strong>Stem Studio</strong> (or click <span class="ui-label">^</span> to pop it out into a
+                      floating window). Audition with <span class="ui-label">&gt; Aud</span> or
+                      <span class="ui-label">Loop Stem</span>, enable <span class="ui-label">LOOP</span> to drag
+                      start/end looplet markers, turn on <span class="ui-label ui-label-emerald">Z-Snap</span> so loop
+                      and slice edges automatically snap to waveform zero-crossings (eliminating pops and clicks), and
+                      optionally toggle <span class="ui-label">REV</span> (reverse) or
+                      <span class="ui-label">NORM -16</span> loudness normalization.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Slice Directly via <span class="ui-label ui-label-emerald">-&gt; 16 Pads</span></h4>
+                    <p>
+                      Click <span class="ui-label ui-label-emerald">-&gt; 16 Pads</span> to open the chop popover. Pick
+                      scope (<strong>Loop [start%..end%]</strong> or <strong>Full Clip</strong>), choose a slicing mode
+                      (<code>Equal 16</code>, <code>Transient</code>, <code>1/4 Bar</code>, <code>1/2 Bar</code>, or
+                      <code>1 Bar</code>), and configure <span class="ui-label">Choke G1</span> (Mute Group 1 so new
+                      chops cut off previous ones cleanly), <span class="ui-label">1-Shot</span>,
+                      <span class="ui-label">Bake Gain/Rev</span>, and <span class="ui-label">Z-Snap</span>. Click
+                      <span class="ui-label ui-label-emerald">Chop -&gt; 16 Pads</span> to load immediately or
+                      <span class="ui-label ui-label-amber">Open in Chop Editor...</span> to manually drag slice
+                      boundaries (<span class="ui-label">+ Split</span>, <span class="ui-label">Del Slice</span>,
+                      <span class="ui-label">1 Whole</span>, <span class="ui-label">No-Click</span>), sample live via
+                      WASAPI Loopback, or save your chopped pads as a reusable <code>.xpm</code> kit.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Perform Chops with Bank A QWERTY / 10-Key / Note Repeat</h4>
+                    <p>
+                      Finger-drum your slices immediately using Apollo&rsquo;s authentic Bank A 4&times;4 grid
+                      (Pad A01 bottom-left through Pad A16 top-right), engage <strong>Note Repeat</strong>
+                      (<code>1/4</code> .. <code>1/64T</code>) with <strong>Swing</strong> (<code>50%&ndash;75%</code>),
+                      or switch on <strong>16L</strong> (16 Levels) and <strong>Quantize (TC)</strong>:
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <div class="pad-map-grid" aria-label="16-Pad MPC Bank A Default QWERTY Mapping">
+                <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A13</span><kbd>1</kbd></div><div class="pad-map-name">Ride</div><div class="pad-map-midi">MIDI 51</div></div>
+                <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A14</span><kbd>2</kbd></div><div class="pad-map-name">Tambourine</div><div class="pad-map-midi">MIDI 54</div></div>
+                <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A15</span><kbd>3</kbd></div><div class="pad-map-name">Cowbell</div><div class="pad-map-midi">MIDI 56</div></div>
+                <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A16</span><kbd>4</kbd></div><div class="pad-map-name">Perc</div><div class="pad-map-midi">MIDI 60</div></div>
+
+                <div class="pad-map-cell row-mid-hi"><div class="pad-map-top"><span>A09</span><kbd>Q</kbd></div><div class="pad-map-name">Low Tom</div><div class="pad-map-midi">MIDI 43</div></div>
+                <div class="pad-map-cell row-mid-hi"><div class="pad-map-top"><span>A10</span><kbd>W</kbd></div><div class="pad-map-name">Mid Tom</div><div class="pad-map-midi">MIDI 47</div></div>
+                <div class="pad-map-cell row-mid-hi"><div class="pad-map-top"><span>A11</span><kbd>E</kbd></div><div class="pad-map-name">High Tom</div><div class="pad-map-midi">MIDI 50</div></div>
+                <div class="pad-map-cell row-mid-hi"><div class="pad-map-top"><span>A12</span><kbd>R</kbd></div><div class="pad-map-name">Crash</div><div class="pad-map-midi">MIDI 49</div></div>
+
+                <div class="pad-map-cell row-mid-lo"><div class="pad-map-top"><span>A05</span><kbd>A</kbd></div><div class="pad-map-name">Clap</div><div class="pad-map-midi">MIDI 39</div></div>
+                <div class="pad-map-cell row-mid-lo"><div class="pad-map-top"><span>A06</span><kbd>S</kbd></div><div class="pad-map-name">Rimshot</div><div class="pad-map-midi">MIDI 37</div></div>
+                <div class="pad-map-cell row-mid-lo"><div class="pad-map-top"><span>A07</span><kbd>D</kbd></div><div class="pad-map-name">Snare 2</div><div class="pad-map-midi">MIDI 40</div></div>
+                <div class="pad-map-cell row-mid-lo"><div class="pad-map-top"><span>A08</span><kbd>F</kbd></div><div class="pad-map-name">Pedal Hat</div><div class="pad-map-midi">MIDI 44</div></div>
+
+                <div class="pad-map-cell row-bot"><div class="pad-map-top"><span>A01</span><kbd>Z</kbd></div><div class="pad-map-name">Kick</div><div class="pad-map-midi">MIDI 36</div></div>
+                <div class="pad-map-cell row-bot"><div class="pad-map-top"><span>A02</span><kbd>X</kbd></div><div class="pad-map-name">Snare</div><div class="pad-map-midi">MIDI 38</div></div>
+                <div class="pad-map-cell row-bot"><div class="pad-map-top"><span>A03</span><kbd>C</kbd></div><div class="pad-map-name">Closed Hat</div><div class="pad-map-midi">MIDI 42</div></div>
+                <div class="pad-map-cell row-bot"><div class="pad-map-top"><span>A04</span><kbd>V</kbd></div><div class="pad-map-name">Open Hat</div><div class="pad-map-midi">MIDI 46</div></div>
+              </div>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 6: TUTORIAL 4 — MULTI-ENGINE SYNTH SUITE & FX RACK
+                 ============================================================ -->
+            <section class="docs-chapter" id="tutorial-synth-fx">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 06 &middot; Tutorial 4</span>
+                  <span class="pill pill-amber">Sound Design &amp; Real-Time DSP</span>
+                </div>
+                <h2>Tutorial 4: Multi-Engine Synth Suite, Deep Controls &amp; FX Rack</h2>
+                <p class="chapter-summary">
+                  Sculpt original patches across Apollo&rsquo;s six built-in synth engines, audition chords hands-free
+                  with <span class="ui-label">Hold</span> and <span class="ui-label">A/B</span> compare, unlock
+                  <span class="ui-label ui-label-amber">DEEP</span> synthesis panels, and chain real-time studio FX.
+                </p>
+              </header>
+
+              <figure class="shot-figure" data-shot-id="synth-fx-rack">
+                <div class="shot-bezel">
+                  <span class="shot-bezel-left">
+                    <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="shot-bezel-title">Multi-Engine Synth Suite &amp; Master FX Chain Rack</span>
+                  </span>
+                  <span class="shot-zoom-hint">Click to Zoom</span>
+                </div>
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Multi-Engine Synth Suite &amp; Master FX Chain Rack">
+                  <img
+                    src="assets/docs/05-synth-fx-rack.png"
+                    width="1600"
+                    height="920"
+                    alt="Apollo Desktop displaying the Multi-Engine Synth Suite with Basic, Analog, FM-Tine, Pluck, Drums, and Ensemble engines, eight rotary shaping knobs, and the docked FX Chain Rack on Master Bus LIVE showing EQ, Comp, and Limiter inserts with the real-time atomic DSP EQ Curve Inspector."
+                    loading="lazy"
+                  />
+                </button>
+                <figcaption class="shot-caption">
+                  <strong>Multi-Engine Synth Suite &amp; Master FX Chain Rack:</strong> Built-in Warm Analog Pad
+                  (Tone/Bite/Drive/Attack/Release/Glide/Breath/Space) paired with the live docked Master Bus FX Chain
+                  Rack (EQ &rarr; Comp &rarr; Limiter) and real-time EQ Curve Inspector.
+                </figcaption>
+              </figure>
+
+              <h3>1. Six Built-In Synth Engines (Plus SF2, SFZ &amp; VST3)</h3>
+              <p>
+                Select any MIDI track to reveal its inline <strong>Track Device Strip</strong> along the bottom of
+                Apollo. Switch engines anytime with the header pills (or compact engine selector), alongside SoundFont
+                <code>.sf2</code>, <code>.sfz</code> multisamples, and third-party VST3 plugins scanned via
+                <span class="ui-label">Tools</span> &rarr; <span class="ui-label">Scan VST3 Plugins...</span> (open a
+                VST3 track&rsquo;s native plugin window via <span class="ui-label">UI</span> on its track header):
+              </p>
+
+              <div class="docs-table-wrap">
+                <table class="docs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Engine Pill</th>
+                      <th scope="col">Synthesis Architecture</th>
+                      <th scope="col"><span class="ui-label ui-label-amber">DEEP</span> Sub-Tabs</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Basic</strong></td>
+                      <td>Lightweight single-oscillator synth (<code>SIN</code>, <code>TRI</code>, <code>SAW</code>, <code>PLS</code>) with ADSR, Low-Pass Filter &amp; LFO</td>
+                      <td>Direct ADSR / Cutoff / LFO strip</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Analog</strong></td>
+                      <td>Dual-Oscillator Virtual Analog synthesizer with 24 dB Ladder Filter (<code>LP24</code>/<code>LP12</code>/<code>BP12</code>/<code>HP12</code>)</td>
+                      <td><code>OSC</code>, <code>VCF</code>, <code>ENV</code>, <code>LFO</code></td>
+                    </tr>
+                    <tr>
+                      <td><strong>FM-Tine</strong></td>
+                      <td>4-Operator Phase-Modulation Rhodes / Electric Piano with tine &amp; bark shaping</td>
+                      <td><code>OP</code>, <code>VCF/ENV</code></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Pluck</strong></td>
+                      <td>Karplus-Strong physical waveguide plucked guitar &amp; string model</td>
+                      <td><code>STR</code> (Damping, T60, Pick, Body)</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Drums</strong></td>
+                      <td>Physical / Analog GM Drum Kit synthesizer with per-kit-piece tuning &amp; audition</td>
+                      <td><code>KICK</code>, <code>SNARE</code>, <code>CLAP</code>, <code>HAT</code>, <code>TOM</code>, <code>CYM</code></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Ensemble</strong></td>
+                      <td>Parallel formant strings, choir, and brass synthesizer with chorus width</td>
+                      <td><code>ENV/LFO</code> &amp; formant shaping</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <h3>2. Macro Strip &amp; Sound-Design Workflow Controls</h3>
+              <p>
+                Every engine exposes 8 tactile performance macros (use the <span class="ui-label">1-4</span> /
+                <span class="ui-label">5-8</span> page toggle in narrow docked layouts):
+              </p>
+
+              <div class="macro-grid">
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Tone</div>
+                  <div class="macro-pill-desc">Primary filter cutoff brightness &amp; spectral warmth.</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Bite</div>
+                  <div class="macro-pill-desc">Filter resonance emphasis, FM index, or upper harmonic edge.</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Drive</div>
+                  <div class="macro-pill-desc">Pre-filter analog saturation warmth and harmonic grit.</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Attack</div>
+                  <div class="macro-pill-desc">Envelope onset speed &mdash; snappy plucks to slow swells.</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Release</div>
+                  <div class="macro-pill-desc">Post-note tail decay duration for tight stabs or lush pads.</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Glide / Trem / Slide / Drop</div>
+                  <div class="macro-pill-desc">Engine-aware 6th macro (portamento, Rhodes tremolo, pitch slide, or 808/kick drop).</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Breath</div>
+                  <div class="macro-pill-desc">Organic air, drift, noise texture, or harmonic motion.</div>
+                </div>
+                <div class="macro-pill-card">
+                  <div class="macro-pill-name">Space</div>
+                  <div class="macro-pill-desc">Stereo chorus width and spatial shimmer blend.</div>
+                </div>
+              </div>
+
+              <ul class="docs-list">
+                <li><strong>Preset Browsing &amp; Saving:</strong> Step through built-in presets with <span class="ui-label">&lt;</span> / <span class="ui-label">&gt;</span> or the preset dropdown, restore defaults with <span class="ui-label">Reset</span>, or store custom patches with <span class="ui-label">Save</span>.</li>
+                <li><strong>Instant Live Audition:</strong> Tap or hold <span class="ui-label ui-label-emerald">Aud</span> to trigger a note/chord, or latch <span class="ui-label">Hold</span> to keep a sustained chord playing hands-free while sweeping <span class="ui-label">Tone</span>, <span class="ui-label">Bite</span>, and <span class="ui-label">Drive</span>.</li>
+                <li><strong><span class="ui-label ui-label-amber">DEEP</span> &amp; <span class="ui-label">A/B</span> Compare:</strong> Toggle <span class="ui-label ui-label-amber">DEEP</span> for full oscillator, ladder filter, envelope, or drum-voice editing, and click <span class="ui-label">A/B</span> anytime to toggle between your custom edit and the preset&rsquo;s baseline state.</li>
+                <li><strong>Pop-Out Windows &amp; Collapsible FX Rack:</strong> Click <span class="ui-label">^</span> (switches to <span class="ui-label">Dock</span> when popped out) to undock either the Synth Inspector or Stem Studio into a resizable floating window, or collapse the strip with <span class="ui-label">v</span>. Click <span class="ui-label ui-label-emerald">+ FX</span> to insert real-time processors inline (<strong>EQ</strong>, <strong>Compressor</strong>, <strong>Multiband</strong>, <strong>Saturation</strong>, <strong>Transient Shaper</strong>, <strong>Delay</strong>, <strong>Reverb</strong>, <strong>Mid/Side</strong>, <strong>Clipper</strong>, <strong>Limiter</strong>, <strong>Chorus</strong>, <strong>Filter</strong>), open <span class="ui-label">Full FX Rack</span> (with <strong>1-click Studio Vocal Chain</strong>, <span class="ui-label">Copy</span>/<span class="ui-label">Paste</span>/<span class="ui-label">Reset</span>, and <span class="ui-label">Pop Out</span>), or launch <span class="ui-label">Tools</span> &rarr; <span class="ui-label">Mastering Suite</span> for final bus polish.</li>
+              </ul>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 7: IN-APP SHA-256 AUTO-UPDATER & SAFE UPGRADES
+                 ============================================================ -->
+            <section class="docs-chapter" id="auto-updater">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 07</span>
+                  <span class="pill pill-emerald">Zero-Friction Safe Upgrades</span>
+                </div>
+                <h2>In-App SHA-256 Auto-Updater &amp; Safe Upgrades</h2>
+                <p class="chapter-summary">
+                  Check for new Apollo releases directly inside Desktop Settings with automatic cryptographic SHA-256
+                  verification and silent in-place upgrades that keep every project, preset, license, and 12.7 GB model
+                  untouched.
+                </p>
+              </header>
+
+              <ol class="tutorial-steps">
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">1</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Click <span class="ui-label">Check Updates</span> in Settings</h4>
+                    <p>
+                      Open <span class="ui-label">Settings</span> &rarr; <span class="ui-label">Providers &amp; Auth</span>
+                      and look at the bottom row of the <strong>Apollo Plan, API Credits &amp; Sponsors</strong> card
+                      (default readout: <code>Apollo v1.0.0 - Up to date</code>). Click
+                      <span class="ui-label">Check Updates</span> to query our live HTTPS manifest endpoint
+                      (<code>https://apollo-license-api.liku408.workers.dev/v1/manifest</code>). Apollo also runs a
+                      lightweight silent startup version check in standalone desktop builds.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">2</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Automatic HTTPS Download &amp; FIPS 180-4 SHA-256 Verification</h4>
+                    <p>
+                      When a newer version is available, <span class="ui-label ui-label-emerald">Install Update</span>
+                      enables automatically. Clicking it downloads the verified installer over strict HTTPS and streams
+                      a built-in pure-C++ <strong>SHA-256</strong> and exact byte-size check against
+                      <code>/v1/manifest</code>. If a download is ever incomplete or tampered with, Apollo rejects and
+                      automatically deletes the temporary installer file before execution.
+                    </p>
+                  </div>
+                </li>
+                <li class="tutorial-step">
+                  <span class="tutorial-step-num">3</span>
+                  <div class="tutorial-step-body">
+                    <h4 class="tutorial-step-title">Silent In-Place Upgrade Preserving All Studio Data</h4>
+                    <p>
+                      Once verified, Apollo launches the Inno Setup upgrade with
+                      <code>/SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS</code>, cleanly closing Apollo, updating the
+                      Core application files in place, and reopening the studio.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <div class="docs-callout docs-callout-emerald" role="note">
+                <div class="docs-callout-title">Everything Preserved Automatically Across Upgrades</div>
+                <p>
+                  In-place updates only touch the Core application directory
+                  (<code>%LOCALAPPDATA%\Programs\LikuLabs\Apollo</code>). Your user studio directory at
+                  <code>%USERPROFILE%\.apollo\</code> &mdash; including all <code>.mmg</code> projects, custom user
+                  synth presets, <code>.xpm</code> MPC kits, your signed <code>~/.apollo/license_token.json</code>, and
+                  your entire <strong>12.7 GB</strong> <code>~/.apollo/models/</code> offline AI pack &mdash; stays
+                  completely untouched.
+                </p>
+              </div>
+            </section>
+
+            <!-- ============================================================
+                 CHAPTER 8: EXPORTING, SHORTCUTS CHEAT SHEET & SUPPORT
+                 ============================================================ -->
+            <section class="docs-chapter" id="shortcuts-export">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 08 &middot; Reference</span>
+                  <span class="pill pill-cyan">Verified From Codebase</span>
+                </div>
+                <h2>Exporting, Verified Keyboard Shortcuts &amp; Troubleshooting</h2>
+                <p class="chapter-summary">
+                  Export 24-bit WAV masters, live mixes, comped MIDI, stems, and MPC kits, keep Apollo&rsquo;s verified
+                  keyboard shortcuts at your fingertips, and reach LikuLabs support whenever you need a hand.
+                </p>
+              </header>
+
+              <h3>Exporting Audio, MIDI, Stems &amp; Projects</h3>
+              <div class="docs-table-wrap">
+                <table class="docs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Export Target</th>
+                      <th scope="col">Where in Apollo</th>
+                      <th scope="col">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Apollo Project (<code>.mmg</code>)</strong></td>
+                      <td>Transport <span class="ui-label">Save As</span> &rarr; <code>Save Project (.mmg)</code> / <code>Save Project As (.mmg)...</code> (<kbd>Ctrl</kbd>+<kbd>S</kbd>)</td>
+                      <td>Preserves full arrangement, MIDI clips, audio track references, mixer levels, synth macros, deep parameters, and FX chains.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Master WAV</strong></td>
+                      <td>Transport <span class="ui-label">Save As</span> &rarr; <code>Export Master WAV...</code></td>
+                      <td>Exports your finished mastered stereo WAV (or bounces a 24-bit stereo master when edited).</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Live Mix WAV (24-bit Stereo)</strong></td>
+                      <td>Transport <span class="ui-label">Save As</span> &rarr; <code>Export Live Mix WAV...</code></td>
+                      <td>Real-time 24-bit stereo bounce incorporating all current Live Mix faders, panning, aux sends, synths, and insert FX.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>MIDI (<code>.mid</code>)</strong></td>
+                      <td>Transport <span class="ui-label">Save As</span> &rarr; <code>Export MIDI (.mid)...</code></td>
+                      <td>Exports lossless multi-track comped MIDI preserving CCs, Pitch Bend, and active take lanes for any external DAW.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Comped Takes &amp; Separated Stems</strong></td>
+                      <td><span class="ui-label">Takes</span> drawer (<code>Export Mastered Comp WAV</code> / <code>Export Comped MIDI</code>) &amp; <span class="ui-label">Files</span> tab</td>
+                      <td>Browse generated master mixes, individual <code>stems/</code> audio renders, and backend-exported MPC <code>.xpj</code> projects right inside <span class="ui-label">Files</span>.</td>
+                    </tr>
+                    <tr>
+                      <td><strong>MPC <code>.xpm</code> Pad Kits</strong></td>
+                      <td><span class="ui-label">16 Pads</span> Deck &rarr; Kit menu</td>
+                      <td>Save chopped stems and custom drum layouts as reusable <code>.xpm</code> kits compatible with Akai MPC hardware and software.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <h3>Verified Keyboard Shortcuts Cheat Sheet</h3>
+              <p>
+                Every shortcut below is verified directly against Apollo&rsquo;s C++ keyboard handlers. Global
+                transport shortcuts automatically pause whenever a text box (such as the prompt editor or license input)
+                has keyboard focus; press <kbd>Esc</kbd> to exit text input cleanly.
+              </p>
+
+              <div class="docs-table-wrap">
+                <table class="docs-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Shortcut</th>
+                      <th scope="col">Scope</th>
+                      <th scope="col">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><kbd>Space</kbd></td>
+                      <td>Global Transport</td>
+                      <td>Toggle Play / Pause (or stop &amp; commit active Audio Track recording / cancel active Count-In)</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Esc</kbd></td>
+                      <td>Global / Input</td>
+                      <td>Stop playback, commit active Audio recording, cancel Count-In, or unfocus active text field</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>R</kbd></td>
+                      <td>Global Transport</td>
+                      <td>Toggle Global Audio Track Record (when not typing or triggering QWERTY Pad A12)</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>C</kbd></td>
+                      <td>Global Transport</td>
+                      <td>Toggle Metronome Click On / Off</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>L</kbd></td>
+                      <td>Global Transport</td>
+                      <td>Toggle Loop Playback On / Off</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Home</kbd> / <kbd>Shift</kbd>+<kbd>Home</kbd></td>
+                      <td>Navigation</td>
+                      <td>Jump to song start (<code>0:00</code>) / jump to active Loop Region start</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>End</kbd> / <kbd>Shift</kbd>+<kbd>End</kbd></td>
+                      <td>Navigation</td>
+                      <td>Jump to track end / jump to active Loop Region end</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td>
+                      <td>Navigation</td>
+                      <td>Skip playback position back / forward by <strong>1 bar</strong></td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Shift</kbd>+<kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td>
+                      <td>Navigation</td>
+                      <td>Fine scrub back / forward by <strong>1 beat</strong></td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Ctrl</kbd>+<kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td>
+                      <td>Navigation</td>
+                      <td>Jump back / forward by <strong>4 bars</strong></td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td>
+                      <td>Project</td>
+                      <td>Save Project (<code>.mmg</code>) / Save Project As (works anywhere in the window)</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td>
+                      <td>Editing</td>
+                      <td>Undo last project action</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd></td>
+                      <td>Editing</td>
+                      <td>Redo last undone action</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Delete</kbd> / <kbd>Backspace</kbd></td>
+                      <td>Arrange &amp; Piano Roll</td>
+                      <td>Delete selected MIDI notes in Piano Roll, delete selected Audio Clip in Arrange, or clear active Loop Region</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Ctrl</kbd>+<kbd>Wheel</kbd></td>
+                      <td>Arrange &amp; Piano Roll</td>
+                      <td>Horizontal timeline zoom in / out</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Shift</kbd>+<kbd>Wheel</kbd></td>
+                      <td>Piano Roll</td>
+                      <td>Vertical note-row zoom in / out (or horizontal pan with horizontal wheel delta)</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>1</kbd>&ndash;<kbd>4</kbd>, <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd>, <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd>, <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd></td>
+                      <td>16-Pad MPC Deck</td>
+                      <td>Trigger Pads A01&ndash;A16 (Bank A) whenever <strong>Pad Keys</strong> toggle is enabled</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>NumLock</kbd> <strong>OFF</strong> + Numpad</td>
+                      <td>16-Pad MPC Deck</td>
+                      <td>Activate Ten-Key Numpad 16-Pad mode (QWERTY pad keys remain active simultaneously)</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Enter</kbd></td>
+                      <td>Prompt Input</td>
+                      <td>Submit your prompt in the Producer Agent sidebar</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <h3>Troubleshooting &amp; Direct LikuLabs Support</h3>
+              <div class="docs-two-col">
+                <div class="docs-mini-card">
+                  <h3>Activation, Billing &amp; Seat Resets</h3>
+                  <p>
+                    Need help with HTTP 409 seat limits, Stripe invoices, subscription changes, or retrieving a lost
+                    license key? Use the self-service portal or troubleshooting checklist on our Support page.
+                  </p>
+                  <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px;">
+                    <a class="btn btn-primary btn-sm" href="support.html">Open Support Center</a>
+                    <a class="btn btn-secondary btn-sm" href="support.html#billing-portal">Stripe Billing Portal</a>
+                  </div>
+                </div>
+                <div class="docs-mini-card">
+                  <h3>Direct Studio Engineering Help</h3>
+                  <p>
+                    Still stuck on an audio interface, CUDA driver, or SmartScreen question? Email LikuLabs directly
+                    with your Windows version, Apollo version, and masked license key
+                    (<code>APOLLO-PRO-****-****-XXXX</code>).
+                  </p>
+                  <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px;">
+                    <a class="btn btn-secondary btn-sm" href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>
+                    <a class="btn btn-ghost btn-sm" href="refunds.html">14-Day Refund Policy</a>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="border-top: none; padding-top: 0;">
+        <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+        <span style="display: flex; flex-wrap: wrap; gap: 16px;">
+          <a href="index.html">Home</a>
+          <a href="docs.html" aria-current="page">Docs</a>
+          <a href="support.html">Support</a>
+          <a href="terms.html">Terms</a>
+          <a href="privacy.html">Privacy</a>
+          <a href="refunds.html">14-Day Refunds</a>
+          <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Accessible Full-Resolution Screenshot Lightbox Modal -->
+  <div
+    class="docs-lightbox"
+    id="docs-lightbox"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="docs-lightbox-title"
+    aria-describedby="docs-lightbox-caption"
+    hidden
+  >
+    <div class="docs-lightbox-panel" data-lightbox-panel>
+      <div class="docs-lightbox-bar">
+        <div class="docs-lightbox-meta">
+          <h2 class="docs-lightbox-title" id="docs-lightbox-title">Apollo Screenshot</h2>
+          <span class="docs-lightbox-dim" data-lightbox-dim></span>
+        </div>
+        <button class="btn btn-ghost btn-sm" type="button" data-lightbox-close aria-label="Close full-resolution preview">
+          Close (Esc)
+        </button>
+      </div>
+      <div class="docs-lightbox-stage" data-lightbox-stage></div>
+      <div class="docs-lightbox-caption" id="docs-lightbox-caption" data-lightbox-caption></div>
+    </div>
+  </div>
+
+  <script src="app.js" defer></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* 1. Sticky Sidebar TOC Active-Section Highlight (IntersectionObserver) */
+      function initDocsToc() {
+        const tocLinks = Array.from(document.querySelectorAll("[data-toc-link]"));
+        const chapters = tocLinks
+          .map(function (link) {
+            const id = link.getAttribute("data-toc-link");
+            const el = id ? document.getElementById(id) : null;
+            return el ? { id: id, el: el, link: link } : null;
+          })
+          .filter(Boolean);
+
+        if (!chapters.length) return;
+
+        function setActive(activeId) {
+          tocLinks.forEach(function (link) {
+            const match = link.getAttribute("data-toc-link") === activeId;
+            link.classList.toggle("is-active", match);
+            if (match) {
+              link.setAttribute("aria-current", "location");
+            } else {
+              link.removeAttribute("aria-current");
+            }
+          });
+        }
+
+        if ("IntersectionObserver" in window) {
+          const visibleMap = new Map();
+          const observer = new IntersectionObserver(
+            function (entries) {
+              entries.forEach(function (entry) {
+                visibleMap.set(entry.target.id, entry.isIntersecting ? entry.boundingClientRect.top : null);
+              });
+
+              let bestId = null;
+              let bestTop = Infinity;
+              visibleMap.forEach(function (top, id) {
+                if (top !== null && Math.abs(top - 100) < bestTop) {
+                  bestTop = Math.abs(top - 100);
+                  bestId = id;
+                }
+              });
+
+              if (bestId) {
+                setActive(bestId);
+              }
+            },
+            {
+              rootMargin: "-84px 0px -58% 0px",
+              threshold: [0, 0.1, 0.25]
+            }
+          );
+
+          chapters.forEach(function (item) {
+            observer.observe(item.el);
+          });
+        }
+
+        const mobileToc = document.querySelector("[data-mobile-toc]");
+        if (mobileToc) {
+          mobileToc.querySelectorAll("a").forEach(function (anchor) {
+            anchor.addEventListener("click", function () {
+              mobileToc.removeAttribute("open");
+            });
+          });
+        }
+
+        window.addEventListener("hashchange", function () {
+          const hashId = window.location.hash.replace(/^#/, "");
+          if (hashId) setActive(hashId);
+        });
+      }
+
+      /* 2. Accessible Click-to-Zoom Screenshot Lightbox Modal */
+      function initScreenshotLightbox() {
+        const dialog = document.getElementById("docs-lightbox");
+        if (!dialog) return;
+
+        const stageEl = dialog.querySelector("[data-lightbox-stage]");
+        const titleEl = document.getElementById("docs-lightbox-title");
+        const dimEl = dialog.querySelector("[data-lightbox-dim]");
+        const captionEl = dialog.querySelector("[data-lightbox-caption]");
+        const closeBtn = dialog.querySelector("[data-lightbox-close]");
+        let imgEl = null;
+        let lastTrigger = null;
+
+        function openLightbox(triggerBtn) {
+          const thumb = triggerBtn.querySelector("img");
+          if (!thumb || !stageEl) return;
+
+          if (!imgEl) {
+            imgEl = document.createElement("img");
+            stageEl.appendChild(imgEl);
+          }
+
+          const figure = triggerBtn.closest("figure");
+          const bezelTitle = figure ? figure.querySelector(".shot-bezel-title") : null;
+          const figcaption = figure ? figure.querySelector("figcaption") : null;
+
+          imgEl.src = thumb.getAttribute("src") || "";
+          imgEl.alt = thumb.getAttribute("alt") || "";
+          if (titleEl) {
+            titleEl.textContent = (bezelTitle && bezelTitle.textContent.trim()) || thumb.alt || "Apollo Screenshot";
+          }
+          if (dimEl) {
+            const w = thumb.naturalWidth || thumb.getAttribute("width") || "";
+            const h = thumb.naturalHeight || thumb.getAttribute("height") || "";
+            dimEl.textContent = w && h ? w + " x " + h + " px" : "";
+            dimEl.hidden = !(w && h);
+          }
+          if (captionEl) {
+            captionEl.textContent = (figcaption && figcaption.textContent.trim()) || thumb.alt || "";
+          }
+
+          lastTrigger = triggerBtn;
+          dialog.hidden = false;
+          document.body.classList.add("lightbox-open");
+          if (closeBtn) closeBtn.focus();
+        }
+
+        function closeLightbox() {
+          if (dialog.hidden) return;
+          dialog.hidden = true;
+          document.body.classList.remove("lightbox-open");
+          if (lastTrigger && typeof lastTrigger.focus === "function") {
+            lastTrigger.focus();
+          }
+          lastTrigger = null;
+        }
+
+        document.querySelectorAll("[data-lightbox-trigger]").forEach(function (trigger) {
+          trigger.addEventListener("click", function () {
+            openLightbox(trigger);
+          });
+        });
+
+        if (closeBtn) {
+          closeBtn.addEventListener("click", closeLightbox);
+        }
+
+        dialog.addEventListener("click", function (ev) {
+          if (ev.target === dialog) {
+            closeLightbox();
+          }
+        });
+
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape" && !dialog.hidden) {
+            ev.preventDefault();
+            closeLightbox();
+          }
+        });
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () {
+          initDocsToc();
+          initScreenshotLightbox();
+        });
+      } else {
+        initDocsToc();
+        initScreenshotLightbox();
+      }
+    })();
+  </script>
+</body>
+</html>

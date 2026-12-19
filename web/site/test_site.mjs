@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -13,6 +14,8 @@ const REQUIRED_FILES = [
   "index.html",
   "styles.css",
   "app.js",
+  "docs.html",
+  "docs.css",
   "success.html",
   "terms.html",
   "privacy.html",
@@ -20,12 +23,14 @@ const REQUIRED_FILES = [
   "support.html",
   "assets/apollo-logo.svg",
   "assets/sponsor_feed_v1.json",
+  "assets/docs/screenshots.json",
   "manifest.json",
   "test_site.mjs"
 ];
 
 const HTML_FILES = [
   "index.html",
+  "docs.html",
   "success.html",
   "terms.html",
   "privacy.html",
@@ -694,4 +699,512 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
     "https://apollo-license-api.liku408.workers.dev/v1/manifest"
   );
   assert.equal(domB.map["[data-manifest-status]"][0].textContent, "Live /v1/manifest synced");
+});
+
+const DOCS_REQUIRED_SECTIONS = [
+  "quickstart",
+  "activation-models",
+  "tutorial-first-song",
+  "tutorial-mixer-recording",
+  "tutorial-stems-mpc",
+  "tutorial-synth-fx",
+  "auto-updater",
+  "shortcuts-export"
+];
+
+const DOCS_LINKED_PAGES = [
+  "index.html",
+  "support.html",
+  "success.html",
+  "privacy.html",
+  "refunds.html",
+  "terms.html"
+];
+
+const TEXT_EXTENSIONS = new Set([
+  ".html",
+  ".css",
+  ".js",
+  ".mjs",
+  ".json",
+  ".svg",
+  ".txt",
+  ".md",
+  ".xml"
+]);
+
+function sha256Hex(value) {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+test("G23P4-01.1: docs.html, docs.css, and assets/docs/screenshots.json exist, are non-empty, and wire styles/app/lightbox cleanly", () => {
+  for (const rel of ["docs.html", "docs.css", "assets/docs/screenshots.json"]) {
+    const full = path.join(SITE_DIR, rel);
+    assert.ok(fs.existsSync(full), `Missing Priority 4 documentation file: ${rel}`);
+    const stat = fs.statSync(full);
+    assert.ok(stat.size > 0, `Priority 4 documentation file is empty: ${rel}`);
+  }
+
+  const docsHtml = readSiteFile("docs.html");
+  const stylesIdx = docsHtml.indexOf('href="styles.css"');
+  const docsCssIdx = docsHtml.indexOf('href="docs.css"');
+  assert.ok(stylesIdx >= 0, "docs.html must load styles.css");
+  assert.ok(docsCssIdx > stylesIdx, "docs.html must load docs.css after styles.css");
+  assert.ok(docsHtml.includes('src="app.js"'), "docs.html must load app.js");
+  assert.ok(docsHtml.includes('role="dialog"'), "docs.html must include accessible lightbox dialog");
+
+  // Verify inline lightbox + TOC script compiles and works behaviorally in a mock DOM sandbox
+  const inlineScripts = [...docsHtml.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)].filter(
+    (m) => !/\bsrc=/.test(m[0])
+  );
+  assert.ok(inlineScripts.length >= 1, "docs.html must contain inline lightbox/TOC script");
+
+  const script = new vm.Script(inlineScripts[0][1], { filename: "docs.html:inline" });
+  const listeners = new Map();
+  const bodyClasses = new Set();
+  const titleEl = { textContent: "" };
+  const dimEl = { textContent: "", hidden: true };
+  const captionEl = { textContent: "" };
+  let closeFocused = false;
+  let triggerFocused = false;
+  const closeBtn = {
+    listeners: {},
+    focus() {
+      closeFocused = true;
+    },
+    addEventListener(ev, fn) {
+      this.listeners[ev] = fn;
+    }
+  };
+  const stageEl = {
+    children: [],
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+  };
+  const dialogEl = {
+    hidden: true,
+    listeners: {},
+    querySelector(sel) {
+      if (sel === "[data-lightbox-stage]") return stageEl;
+      if (sel === "[data-lightbox-dim]") return dimEl;
+      if (sel === "[data-lightbox-caption]") return captionEl;
+      if (sel === "[data-lightbox-close]") return closeBtn;
+      return null;
+    },
+    addEventListener(ev, fn) {
+      this.listeners[ev] = fn;
+    }
+  };
+  const fakeThumb = {
+    naturalWidth: 1600,
+    naturalHeight: 920,
+    alt: "Workspace screenshot",
+    getAttribute(k) {
+      if (k === "src") return "assets/docs/01-arrange-workspace.png";
+      if (k === "alt") return "Workspace screenshot";
+      if (k === "width") return "1600";
+      if (k === "height") return "920";
+      return null;
+    }
+  };
+  const fakeFigure = {
+    querySelector(sel) {
+      if (sel === ".shot-bezel-title") return { textContent: "Arrange Workspace" };
+      if (sel === "figcaption") return { textContent: "Full workspace caption" };
+      return null;
+    }
+  };
+  const triggerBtn = {
+    listeners: {},
+    focus() {
+      triggerFocused = true;
+    },
+    querySelector(sel) {
+      return sel === "img" ? fakeThumb : null;
+    },
+    closest(sel) {
+      return sel === "figure" ? fakeFigure : null;
+    },
+    addEventListener(ev, fn) {
+      this.listeners[ev] = fn;
+    }
+  };
+  const tocLinkAttrs = new Map();
+  const tocLinkClasses = new Set();
+  const fakeTocLink = {
+    getAttribute(k) {
+      return k === "data-toc-link" ? "quickstart" : tocLinkAttrs.get(k) || null;
+    },
+    setAttribute(k, v) {
+      tocLinkAttrs.set(k, String(v));
+    },
+    removeAttribute(k) {
+      tocLinkAttrs.delete(k);
+    },
+    classList: {
+      toggle(cls, on) {
+        if (on) tocLinkClasses.add(cls);
+        else tocLinkClasses.delete(cls);
+      }
+    }
+  };
+  let observedCallback = null;
+  class MockIntersectionObserver {
+    constructor(cb) {
+      observedCallback = cb;
+    }
+    observe() {}
+  }
+
+  const sandbox = {
+    window: {
+      IntersectionObserver: MockIntersectionObserver,
+      location: { hash: "" },
+      addEventListener() {}
+    },
+    IntersectionObserver: MockIntersectionObserver,
+    document: {
+      readyState: "complete",
+      body: {
+        classList: {
+          add(c) {
+            bodyClasses.add(c);
+          },
+          remove(c) {
+            bodyClasses.delete(c);
+          }
+        }
+      },
+      getElementById(id) {
+        if (id === "docs-lightbox") return dialogEl;
+        if (id === "docs-lightbox-title") return titleEl;
+        if (id === "quickstart") return { id: "quickstart" };
+        return null;
+      },
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "[data-toc-link]") return [fakeTocLink];
+        if (sel === "[data-lightbox-trigger]") return [triggerBtn];
+        return [];
+      },
+      createElement(tag) {
+        return { tagName: tag.toUpperCase(), src: "", alt: "" };
+      },
+      addEventListener(ev, fn) {
+        listeners.set(ev, fn);
+      }
+    }
+  };
+
+  script.runInNewContext(sandbox);
+
+  // Trigger IntersectionObserver callback for #quickstart
+  assert.ok(typeof observedCallback === "function", "IntersectionObserver must be registered");
+  observedCallback([
+    { target: { id: "quickstart" }, isIntersecting: true, boundingClientRect: { top: 96 } }
+  ]);
+  assert.ok(tocLinkClasses.has("is-active"), "TOC link should become active when chapter intersects");
+  assert.equal(tocLinkAttrs.get("aria-current"), "location");
+
+  // Open lightbox via trigger click, verify populated metadata & Esc close
+  assert.equal(dialogEl.hidden, true);
+  triggerBtn.listeners.click();
+  assert.equal(dialogEl.hidden, false);
+  assert.ok(bodyClasses.has("lightbox-open"));
+  assert.equal(closeFocused, true);
+  assert.equal(stageEl.children.length, 1);
+  assert.equal(stageEl.children[0].src, "assets/docs/01-arrange-workspace.png");
+  assert.equal(titleEl.textContent, "Arrange Workspace");
+  assert.equal(dimEl.textContent, "1600 x 920 px");
+  assert.equal(captionEl.textContent, "Full workspace caption");
+
+  let prevented = false;
+  listeners.get("keydown")({
+    key: "Escape",
+    preventDefault() {
+      prevented = true;
+    }
+  });
+  assert.equal(prevented, true);
+  assert.equal(dialogEl.hidden, true);
+  assert.equal(bodyClasses.has("lightbox-open"), false);
+  assert.equal(triggerFocused, true);
+
+  // Re-open and close via backdrop click
+  triggerBtn.listeners.click();
+  assert.equal(dialogEl.hidden, false);
+  dialogEl.listeners.click({ target: dialogEl });
+  assert.equal(dialogEl.hidden, true);
+});
+
+test("G23P4-01.2: all 8 required documentation sections exist, every TOC/internal #anchor resolves, and manifest specs stay synced", () => {
+  const docsHtml = readSiteFile("docs.html");
+  const manifest = JSON.parse(readSiteFile("manifest.json"));
+
+  const allIds = new Set([...docsHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  for (const sectionId of DOCS_REQUIRED_SECTIONS) {
+    assert.ok(
+      new RegExp(`<section\\b[^>]*\\bid="${sectionId}"`, "i").test(docsHtml),
+      `docs.html missing required <section id="${sectionId}">`
+    );
+    assert.ok(
+      docsHtml.includes(`href="#${sectionId}"`),
+      `docs.html TOC missing anchor link href="#${sectionId}"`
+    );
+  }
+
+  // Every desktop & mobile TOC link and every internal #anchor in docs.html must resolve
+  const hashRefs = [...docsHtml.matchAll(/\bhref="#([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(hashRefs.length >= DOCS_REQUIRED_SECTIONS.length * 2, "Expected desktop and mobile TOC anchors");
+  for (const anchor of hashRefs) {
+    assert.ok(allIds.has(anchor), `Unresolved #${anchor} anchor in docs.html`);
+  }
+
+  // Every [data-copy-target="#..."] button must resolve to a valid element id
+  const copyTargets = [...docsHtml.matchAll(/\bdata-copy-target="#([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(copyTargets.length >= 4, "Expected copyable PowerShell/curl/SHA-256 commands in docs.html");
+  for (const targetId of copyTargets) {
+    assert.ok(allIds.has(targetId), `Unresolved data-copy-target="#${targetId}" in docs.html`);
+  }
+
+  // Verified v1.0.0 release sizes and SHA-256 hashes stay aligned with manifest.json
+  assert.ok(docsHtml.includes("162 MB"), "docs.html missing Bundle 1 Core download size (162 MB)");
+  assert.ok(docsHtml.includes("350 MB"), "docs.html missing Bundle 1 Core installed size (350 MB)");
+  assert.ok(docsHtml.includes("12.7 GB"), "docs.html missing Bundle 2 Model Pack size (12.7 GB)");
+  assert.ok(docsHtml.includes(manifest.core.sha256), "docs.html Core SHA-256 out of sync with manifest.json");
+  assert.ok(
+    docsHtml.includes(manifest.model_pack.sha256),
+    "docs.html Model Pack SHA-256 out of sync with manifest.json"
+  );
+});
+
+test("G23P4-01.3: every screenshot in docs.html and screenshots.json is a valid 10KB-2MB PNG with matching dimensions, alt, and figcaption", () => {
+  const docsHtml = readSiteFile("docs.html");
+  const docsAssetsDir = path.join(SITE_DIR, "assets", "docs");
+  const screenshots = JSON.parse(readSiteFile("assets/docs/screenshots.json"));
+
+  assert.ok(Array.isArray(screenshots) && screenshots.length >= 6, "screenshots.json must list at least 6 screenshots");
+  const validSectionSet = new Set(DOCS_REQUIRED_SECTIONS);
+  const manifestBySrc = new Map();
+  const seenIds = new Set();
+
+  for (const entry of screenshots) {
+    assert.ok(typeof entry.id === "string" && entry.id.trim().length > 0, "screenshot.id required");
+    assert.equal(seenIds.has(entry.id), false, `Duplicate screenshot id: ${entry.id}`);
+    seenIds.add(entry.id);
+    assert.match(entry.filename, /^[a-z0-9-]+\.png$/i, `Unexpected screenshot filename: ${entry.filename}`);
+    assert.ok(validSectionSet.has(entry.section), `Invalid screenshot section on ${entry.filename}: ${entry.section}`);
+    assert.ok(typeof entry.title === "string" && entry.title.trim().length > 0);
+    assert.ok(typeof entry.alt === "string" && entry.alt.trim().length > 0);
+    assert.ok(typeof entry.caption === "string" && entry.caption.trim().length > 0);
+    manifestBySrc.set(`assets/docs/${entry.filename}`, entry);
+  }
+
+  // Every .png on disk under web/site/assets/docs/ must be tracked in screenshots.json
+  const diskPngs = fs
+    .readdirSync(docsAssetsDir)
+    .filter((name) => name.toLowerCase().endsWith(".png"))
+    .sort();
+  assert.deepEqual(
+    diskPngs,
+    screenshots.map((s) => s.filename).sort(),
+    "Disk PNGs in web/site/assets/docs/ must match screenshots.json 1:1"
+  );
+
+  // Every <img> in docs.html must exist on disk
+  const allImgTags = [...docsHtml.matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
+  assert.ok(allImgTags.length > screenshots.length, "docs.html should include logo + all doc screenshots");
+  for (const imgTag of allImgTags) {
+    const src = imgTag.match(/\bsrc="([^"]+)"/i)?.[1];
+    assert.ok(src, `<img> missing src attribute: ${imgTag}`);
+    const fullPath = path.resolve(SITE_DIR, src);
+    assert.ok(fullPath.startsWith(SITE_DIR), `Image path escapes web/site: ${src}`);
+    assert.ok(fs.existsSync(fullPath), `Missing image referenced in docs.html: ${src}`);
+  }
+
+  // Every <figure> screenshot must exist, pass PNG magic/size/dimension checks, and have non-empty alt + figcaption
+  const figureMatches = [...docsHtml.matchAll(/<figure\b[^>]*>([\s\S]*?)<\/figure>/gi)];
+  assert.equal(
+    figureMatches.length,
+    screenshots.length,
+    `Expected ${screenshots.length} screenshot <figure> blocks in docs.html, found ${figureMatches.length}`
+  );
+
+  const embeddedSrcs = new Set();
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const minBytes = 10 * 1024;
+  const maxBytes = 2 * 1024 * 1024;
+
+  for (const match of figureMatches) {
+    const figureHtml = match[1];
+    const imgTag = figureHtml.match(/<img\b[^>]*>/i)?.[0];
+    assert.ok(imgTag, "Screenshot <figure> missing <img> tag");
+
+    const src = imgTag.match(/\bsrc="([^"]+)"/i)?.[1];
+    const attrW = Number(imgTag.match(/\bwidth="(\d+)"/i)?.[1]);
+    const attrH = Number(imgTag.match(/\bheight="(\d+)"/i)?.[1]);
+    const alt = (imgTag.match(/\balt="([^"]*)"/i)?.[1] || "").trim();
+    const captionRaw = figureHtml.match(/<figcaption\b[^>]*>([\s\S]*?)<\/figcaption>/i)?.[1] || "";
+    const captionText = captionRaw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+    assert.ok(src && src.startsWith("assets/docs/"), `Screenshot <img> must reference assets/docs/: ${src}`);
+    assert.ok(alt.length > 0, `Screenshot <img> missing non-empty alt text: ${src}`);
+    assert.ok(captionText.length > 0, `Screenshot <figure> missing non-empty <figcaption>: ${src}`);
+
+    const meta = manifestBySrc.get(src);
+    assert.ok(meta, `Screenshot ${src} not listed in assets/docs/screenshots.json`);
+    assert.equal(embeddedSrcs.has(src), false, `Duplicate screenshot embed in docs.html: ${src}`);
+    embeddedSrcs.add(src);
+
+    const fullPath = path.join(SITE_DIR, src);
+    assert.ok(fs.existsSync(fullPath), `Screenshot file missing on disk: ${src}`);
+    const buf = fs.readFileSync(fullPath);
+
+    // Valid PNG magic header (89 50 4E 47 0D 0A 1A 0A)
+    assert.ok(buf.length >= 24, `PNG file truncated: ${src}`);
+    assert.ok(buf.subarray(0, 8).equals(pngMagic), `Invalid PNG magic header in ${src}`);
+
+    // Size between 10 KB and 2 MB and matches screenshots.json
+    assert.ok(
+      buf.length >= minBytes && buf.length <= maxBytes,
+      `Screenshot ${src} size ${buf.length} bytes outside [10 KB, 2 MB]`
+    );
+    assert.equal(buf.length, meta.bytes, `Byte size mismatch between disk and screenshots.json for ${src}`);
+
+    // PNG IHDR width/height matches screenshots.json and HTML width/height attributes
+    const pngWidth = buf.readUInt32BE(16);
+    const pngHeight = buf.readUInt32BE(20);
+    assert.equal(pngWidth, meta.width, `PNG width mismatch vs screenshots.json for ${src}`);
+    assert.equal(pngHeight, meta.height, `PNG height mismatch vs screenshots.json for ${src}`);
+    assert.equal(attrW, pngWidth, `HTML width attr mismatch vs PNG IHDR for ${src}`);
+    assert.equal(attrH, pngHeight, `HTML height attr mismatch vs PNG IHDR for ${src}`);
+  }
+
+  assert.equal(
+    embeddedSrcs.size,
+    screenshots.length,
+    "All screenshots in screenshots.json must be embedded in docs.html"
+  );
+});
+
+test("G23P4-01.4: docs.html is linked in both navigation and footer of all primary site HTML pages", () => {
+  for (const page of DOCS_LINKED_PAGES) {
+    const html = readSiteFile(page);
+    assert.ok(
+      /<nav\b[^>]*>[\s\S]*?<a\b[^>]*href="docs\.html"[^>]*>[\s\S]*?<\/a>[\s\S]*?<\/nav>/i.test(html),
+      `${page} top <nav> must link to docs.html`
+    );
+    assert.ok(
+      /<footer\b[^>]*>[\s\S]*?<a\b[^>]*href="docs\.html"[^>]*>[\s\S]*?<\/a>[\s\S]*?<\/footer>/i.test(html),
+      `${page} <footer> must link to docs.html`
+    );
+  }
+});
+
+test("G23P4-01.5: strict zero-leak check across all web/site/ text files (repo hosts, street addresses, personal identity/paths, real license keys)", () => {
+  const forbiddenHosts = [
+    ["git", "hub.com"].join(""),
+    ["git", "lab.com"].join(""),
+    ["bit", "bucket.org"].join("")
+  ];
+  const streetPattern =
+    /\b\d{3,5}\s+[A-Z][a-z]+\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place)\b/;
+  const userPathPattern = /[A-Za-z]:[\\/]Users[\\/]/i;
+  const apolloKeyPattern = /\bAPOLLO-(?:PRO|FND|STU|DEV)-[A-Z0-9*]{4}-[A-Z0-9*]{4}-[A-Z0-9*]{4}\b/gi;
+  const allowedPlaceholderKeys = new Set([
+    "APOLLO-PRO-XXXX-XXXX-XXXX",
+    "APOLLO-FND-XXXX-XXXX-XXXX",
+    "APOLLO-PRO-****-****-XXXX",
+    "APOLLO-FND-****-****-XXXX"
+  ]);
+  // SHA-256 digests of forbidden PII / sandbox key values (stored hashed so no sensitive strings live in web/site/)
+  const forbiddenTokenHashes = new Set([
+    "8bd4600383129ca7818682c5e9d43a4f9f8ab9e6a311cd9263281c8f983ec468",
+    "fe4d1366977677a92babda71458fd6632314693c12ca90b478b30b7944b0fae2",
+    "69d3990891913d8f43f0dc104384c89694b5557fe5a8855a61c86e131fb2bbdd"
+  ]);
+
+  const scannedRelPaths = new Set();
+  for (const full of walkFiles(SITE_DIR)) {
+    const ext = path.extname(full).toLowerCase();
+    if (!TEXT_EXTENSIONS.has(ext)) continue;
+
+    const rel = path.relative(SITE_DIR, full).replace(/\\/g, "/");
+    scannedRelPaths.add(rel);
+    const raw = fs.readFileSync(full, "utf8");
+    const lower = raw.toLowerCase();
+
+    for (const host of forbiddenHosts) {
+      assert.equal(lower.includes(host), false, `Forbidden repository host (${host}) found in ${rel}`);
+    }
+
+    assert.equal(
+      streetPattern.test(raw),
+      false,
+      `Possible personal street address detected in ${rel}`
+    );
+
+    assert.equal(
+      userPathPattern.test(raw),
+      false,
+      `Personal Windows user directory path leaked in ${rel}`
+    );
+
+    // Every APOLLO-* key in web/site/ must be an approved placeholder, never a real minted/sandbox key
+    const keyMatches = raw.match(apolloKeyPattern) || [];
+    for (const key of keyMatches) {
+      assert.ok(
+        allowedPlaceholderKeys.has(key.toUpperCase()),
+        `Non-placeholder Apollo license key leaked in ${rel}: ${key}`
+      );
+      assert.equal(
+        forbiddenTokenHashes.has(sha256Hex(key.toLowerCase())),
+        false,
+        `Forbidden sandbox license key leaked in ${rel}`
+      );
+    }
+
+    // Check individual alphanumeric tokens and adjacent pairs against forbidden PII digests
+    const tokens = lower.match(/[a-z0-9]+/g) || [];
+    for (let i = 0; i < tokens.length; i++) {
+      assert.equal(
+        forbiddenTokenHashes.has(sha256Hex(tokens[i])),
+        false,
+        `Forbidden personal identifier token leaked in ${rel}`
+      );
+      if (i + 1 < tokens.length) {
+        assert.equal(
+          forbiddenTokenHashes.has(sha256Hex(`${tokens[i]} ${tokens[i + 1]}`)),
+          false,
+          `Forbidden personal name leaked in ${rel}`
+        );
+        assert.equal(
+          forbiddenTokenHashes.has(sha256Hex(`${tokens[i]}${tokens[i + 1]}`)),
+          false,
+          `Forbidden compact personal identifier leaked in ${rel}`
+        );
+      }
+    }
+  }
+
+  for (const requiredTextFile of [
+    "docs.html",
+    "docs.css",
+    "assets/docs/screenshots.json",
+    "index.html",
+    "support.html",
+    "success.html",
+    "privacy.html",
+    "refunds.html",
+    "terms.html"
+  ]) {
+    assert.ok(
+      scannedRelPaths.has(requiredTextFile),
+      `Zero-leak scan did not include ${requiredTextFile}`
+    );
+  }
 });
