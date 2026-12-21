@@ -14,7 +14,7 @@
   "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
   "sha256": "3bbbc17dd57370898a4575326550a034343ec69ccf1db1d9a9132567bb5577b4",
   "size_bytes": 169947640,
-  "release_notes": "Apollo v1.0.0 Holiday Launch Release — Native Windows DAW, 16-Pad MPC Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP Producer Agent, and On-Device ACE-Step Neural Stems.",
+  "release_notes": "Apollo v1.0.0 Holiday Launch Release — Native Windows DAW, 16-Pad Stem Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP Producer Agent, and On-Device ACE-Step Neural Stems.",
   "sponsor_feed_url": "https://likulabs-apollo.pages.dev/assets/sponsor_feed_v1.json",
   "core": {
     "version": "1.0.0",

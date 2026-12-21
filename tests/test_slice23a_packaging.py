@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ISS_PATH = REPO_ROOT / "packaging" / "apollo_core.iss"
 INSTALLER_SCRIPT = REPO_ROOT / "scripts" / "build_windows_installer.ps1"
 MODEL_PACK_SCRIPT = REPO_ROOT / "scripts" / "build_model_pack.ps1"
+AZURE_METADATA_EXAMPLE = REPO_ROOT / "packaging" / "azure_signing_metadata.example.json"
 
 
 def _resolve_powershell() -> str:
@@ -237,6 +238,65 @@ def test_powershell_scripts_parse_cleanly_via_ast(
         assert expected in declared_params, (
             f"Missing parameter -{expected} in {script_path.name}; found: {sorted(declared_params)}"
         )
+
+
+def test_azure_signing_metadata_example_parses_with_required_keys() -> None:
+    """The committed example metadata has exactly the 3 non-secret keys, ASCII only."""
+    assert AZURE_METADATA_EXAMPLE.is_file(), f"Missing {AZURE_METADATA_EXAMPLE}"
+    raw = AZURE_METADATA_EXAMPLE.read_text(encoding="utf-8")
+    assert raw.isascii(), "azure_signing_metadata.example.json must remain pure ASCII"
+    data = json.loads(raw)
+    assert isinstance(data, dict)
+    assert data == {
+        "Endpoint": "https://wus2.codesigning.azure.net/",
+        "CodeSigningAccountName": "likulabs-apollo-sign",
+        "CertificateProfileName": "apollo-windows-public",
+    }
+    lowered = raw.lower()
+    for forbidden in ("tenant", "subscription", "secret", "password", "token", "client_id", "clientid"):
+        assert forbidden not in lowered, f"Example metadata must not contain '{forbidden}'"
+
+
+def test_installer_script_signing_command_and_verification_contract() -> None:
+    """Static contract: ACS timestamp flags, dlib/dmdf signing, and Authenticode verification."""
+    text = INSTALLER_SCRIPT.read_text(encoding="utf-8")
+    assert text.isascii()
+    assert re.search(
+        r"sign /v /fd SHA256 /tr 'http://timestamp\.acs\.microsoft\.com' /td SHA256 /dlib \$dlib /dmdf \$metadata",
+        text,
+    ), "Azure signing command must use /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib /dmdf"
+    assert "Get-AuthenticodeSignature" in text
+    assert re.search(r"\.Status\s+-ne\s+'Valid'", text), "Must throw unless Authenticode Status is Valid"
+    assert "APOLLO_AZURE_SIGNING_METADATA" in text
+    assert "azure_signing_metadata.json" in text
+    assert "ArtifactSigningClient" in text
+    assert "Windows Kits" in text
+    # Unsigned fallback must be an explicit, non-throwing path.
+    assert "build stays UNSIGNED" in text
+    # Every signtool invocation must carry a timestamp (/tr and /td).
+    for line in text.splitlines():
+        if re.search(r"&\s+\$signTool\s+sign\b", line):
+            assert "/tr " in line and "/td SHA256" in line, f"signtool call without timestamp: {line.strip()}"
+    # Never print secrets: no debug tracing, no echo of metadata contents.
+    assert "/debug" not in text
+
+
+def test_azure_signing_metadata_real_file_not_committed() -> None:
+    """Only the .example.json is committed; the real metadata file must not be tracked."""
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git not available")
+    proc = subprocess.run(
+        [git, "ls-files", "--", "packaging/azure_signing_metadata.json"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        pytest.skip("not a git checkout")
+    assert proc.stdout.strip() == ""
 
 
 def test_build_model_pack_dry_run_and_verified_zip_manifest(tmp_path: Path) -> None:

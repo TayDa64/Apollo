@@ -467,7 +467,7 @@ public:
     /** Add a new track. */
     void addTrack(TrackType type = TrackType::MIDI, const juce::String& name = "");
     void addAudioTrack(bool stereoInput, const juce::String& name = "");
-    void addMpcSampleTrack(const juce::String& name = "MPC Sample Track");
+    void addMpcSampleTrack(const juce::String& name = "Sample Pad Track");
 
     /** Provider returning available hardware input channel names from AudioEngine. */
     void setInputChannelNamesProvider(std::function<juce::StringArray()> provider);

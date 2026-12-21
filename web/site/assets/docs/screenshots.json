@@ -38,10 +38,10 @@
     "width": 1600,
     "height": 920,
     "bytes": 123875,
-    "title": "Neural Stem Studio & 16-Pad MPC Chopper",
+    "title": "Neural Stem Studio & 16-Pad Stem Chopper",
     "alt": "Apollo Neural Stem Studio showing the Neural Brass audio stem waveform with 16 numbered chop slice guides, LUFS and peak loudness readout, Audition, Loop Stem, Refine, -> 16 Pads button, GAIN/NORM -16/TRIM/HPF/LPF/PAN knobs, and zero-crossing LOOP/REV/Z-Snap start and end controls.",
     "caption": "Neural Stem Studio & 16-Pad Chopper displaying the Neural Brass waveform sliced into 16 numbered chop regions with LUFS metering, zero-crossing Z-Snap loop controls, and one-click -> 16 Pads slicing.",
-    "section": "tutorial-stems-mpc"
+    "section": "tutorial-stems-pads"
   },
   {
     "id": "synth-fx-rack",
@@ -74,6 +74,6 @@
     "title": "Local GPU (ACE-Step) Neural Stems & VRAM Lifecycle Controls",
     "alt": "Apollo Producer Agent Settings Neural Stems card configured for Local GPU (ACE-Step) at http://127.0.0.1:8790 with model ace-step-v1, green Connected: ace-step-v1 (Apache-2.0) badge, Start GPU, Free VRAM, Stop, Open Status Page buttons, and 7 min VRAM Idle Offload selector with +10m Extend.",
     "caption": "On-device Local GPU (ACE-Step v1 Apache-2.0) Neural Stem configuration with live connection status, Start GPU / Free VRAM / Stop controls, and automatic VRAM Idle Offload timer.",
-    "section": "tutorial-stems-mpc"
+    "section": "tutorial-stems-pads"
   }
 ]

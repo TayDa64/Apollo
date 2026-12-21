@@ -706,7 +706,7 @@ const DOCS_REQUIRED_SECTIONS = [
   "activation-models",
   "tutorial-first-song",
   "tutorial-mixer-recording",
-  "tutorial-stems-mpc",
+  "tutorial-stems-pads",
   "tutorial-synth-fx",
   "auto-updater",
   "shortcuts-export"
@@ -1207,4 +1207,107 @@ test("G23P4-01.5: strict zero-leak check across all web/site/ text files (repo h
       `Zero-leak scan did not include ${requiredTextFile}`
     );
   }
+});
+
+test("G23G-01.1: trademark hygiene - no direct MPC product claims; visible MPC only appears in a nominative compatibility + non-affiliation sentence naming inMusic Brands", () => {
+  const forbiddenClaims = [
+    "16-Pad MPC",
+    "MPC Chopper",
+    "MPC Sampler",
+    "MPC Deck",
+    "MPC Workflow",
+    "MPC projects",
+    "MPC sample",
+    "MPC Stem",
+    "MPC Sample Track",
+    "MPC Live",
+    "MPC .xpm"
+  ];
+
+  let disclosureCount = 0;
+  const scanned = [];
+  for (const full of walkFiles(SITE_DIR)) {
+    const ext = path.extname(full).toLowerCase();
+    if (!TEXT_EXTENSIONS.has(ext)) continue;
+    const rel = path.relative(SITE_DIR, full).replace(/\\/g, "/");
+    if (rel === "test_site.mjs") continue;
+    scanned.push(rel);
+
+    const raw = fs.readFileSync(full, "utf8");
+    const lowerRaw = raw.toLowerCase();
+    for (const claim of forbiddenClaims) {
+      assert.equal(
+        lowerRaw.includes(claim.toLowerCase()),
+        false,
+        `Direct MPC product claim "${claim}" found in ${rel}`
+      );
+    }
+
+    // Any uppercase MPC word must live on a line that is a nominative compatibility sentence with a non-affiliation statement.
+    for (const line of raw.split(/\r?\n/)) {
+      if (!/\bMPC\b/.test(line)) continue;
+      disclosureCount += 1;
+      assert.match(line, /not affiliated with/i, `MPC mentioned without non-affiliation statement in ${rel}: ${line.trim()}`);
+      assert.match(line, /inMusic Brands/, `MPC mentioned without inMusic Brands in ${rel}: ${line.trim()}`);
+      assert.match(line, /compatib|works with|including Akai MPC-style/i, `MPC mention is not a nominative compatibility sentence in ${rel}`);
+    }
+
+    // Lowercase/other-case MPC is only allowed as internal CSS class/identifier tokens (mpc-*), never as visible copy.
+    // CSS/HTML comments are not visible copy, so internal source-file references there are tolerated.
+    const withoutDisclosure = raw
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .split(/\r?\n/)
+      .filter((line) => !/\bMPC\b/.test(line))
+      .join("\n")
+      .replace(/[A-Za-z0-9_.#-]*mpc-[A-Za-z0-9_-]+/gi, "");
+    assert.equal(/mpc/i.test(withoutDisclosure), false, `Stray visible "MPC" text in ${rel}`);
+  }
+
+  assert.ok(scanned.includes("index.html") && scanned.includes("docs.html"), "Trademark scan must include index.html and docs.html");
+  assert.ok(disclosureCount >= 2, "Expected the compatibility disclosure in both index.html and docs.html");
+
+  for (const rel of ["index.html", "docs.html"]) {
+    const html = readSiteFile(rel);
+    const m = html.match(/id="compatibility-disclosure"[\s\S]*?(?=<\/div>\s*(?:<\/div>|<\/details>|<h|<section|<footer)|$)/);
+    assert.ok(m, `${rel} is missing #compatibility-disclosure`);
+    assert.match(m[0], /\bMPC\b/, `${rel} disclosure must contain the nominative MPC reference`);
+    assert.match(m[0], /not affiliated with, sponsored by, or endorsed by inMusic Brands, Inc\./, `${rel} disclosure missing non-affiliation statement`);
+  }
+});
+
+test("G23G-01.2: docs.html documents laptop-friendly navigation shortcuts alongside Home/End", () => {
+  const html = readSiteFile("docs.html");
+  const section = html.slice(html.indexOf('id="shortcuts-export"'));
+  assert.ok(section.length > 100, "shortcuts-export section missing");
+  const rows = [...section.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map((m) =>
+    m[1]
+      .replace(/<\/kbd>\s*\+\s*<kbd>/g, "+")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&uarr;/g, "Up")
+      .replace(/&darr;/g, "Down")
+      .replace(/&larr;/g, "Left")
+      .replace(/&rarr;/g, "Right")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
+  const find = (re) => rows.find((r) => re.test(r));
+
+  const start = find(/Shift\+Up/);
+  assert.ok(start, "Shift+Up row missing");
+  assert.match(start, /Ctrl\+Shift\+Left/);
+  assert.match(start, /song start/i);
+
+  const end = find(/Shift\+Down/);
+  assert.ok(end, "Shift+Down row missing");
+  assert.match(end, /Ctrl\+Shift\+Right/);
+  assert.match(end, /track end/i);
+
+  const loop = find(/Alt\+Left/);
+  assert.ok(loop, "Alt+Left row missing");
+  assert.match(loop, /Alt\+Right/);
+  assert.match(loop, /loop region/i);
+
+  assert.ok(find(/^Home \/ Shift\+Home/), "Home / Shift+Home row must remain");
+  assert.ok(find(/^End \/ Shift\+End/), "End / Shift+End row must remain");
 });

@@ -23,10 +23,15 @@
     Stages dist\staging\apollo-core\ and writes apollo_bundle_manifest.json without running ISCC.exe.
 
 .PARAMETER SignToolPath
-    Optional path to signtool.exe for Authenticode / Azure Artifact Signing.
+    Optional path to signtool.exe for Authenticode / Azure Artifact Signing. When blank, signtool.exe is
+    auto-discovered (PATH, newest Windows Kits 10 x64, ArtifactSigningClientTools). If no signing tools or
+    metadata are available the build continues UNSIGNED; when signing succeeds the result is verified with
+    Get-AuthenticodeSignature (Status must be Valid).
 
 .PARAMETER AzureSigningMetadata
-    Optional path to an Azure Artifact Signing JSON metadata file (.json).
+    Optional path to an Azure Artifact Signing JSON metadata file (.json). When blank, falls back to env
+    APOLLO_AZURE_SIGNING_METADATA, then packaging\azure_signing_metadata.json (uncommitted; see
+    packaging\azure_signing_metadata.example.json).
     When provided, signtool.exe is invoked with Azure.CodeSigning.Dlib.dll and the
     Microsoft ACS RFC 3161 timestamp server.
 
@@ -501,6 +506,29 @@ function New-ApolloBundleManifest {
     return $manifest
 }
 
+function Get-ApolloExistingDirs {
+    param([string[]]$Candidates)
+
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($c in $Candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c) -and (Test-Path -LiteralPath $c -PathType Container)) {
+            $found.Add($c)
+        }
+    }
+    return @($found.ToArray())
+}
+
+function Get-ApolloVersionSortKey {
+    param([string]$Path)
+
+    # Sort key from the first dotted version found in the path (e.g. 10.0.22621.0), else 0.0.
+    $m = [regex]::Match($Path, '\d+(\.\d+){1,3}')
+    if ($m.Success) {
+        try { return [version]$m.Value } catch { return [version]'0.0' }
+    }
+    return [version]'0.0'
+}
+
 function Resolve-SignToolExecutable {
     param([string]$ExplicitPath = '')
 
@@ -516,13 +544,32 @@ function Resolve-SignToolExecutable {
         return $cmd.Source
     }
 
-    $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-    if (Test-Path -LiteralPath $kitsRoot) {
+    # Newest Windows Kits 10 x64 signtool.exe (sorted by SDK version, not by string).
+    $kitsRoots = Get-ApolloExistingDirs -Candidates @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'),
+        (Join-Path $env:ProgramFiles 'Windows Kits\10\bin')
+    )
+    foreach ($kitsRoot in $kitsRoots) {
         $candidates = @(Get-ChildItem -LiteralPath $kitsRoot -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-            Sort-Object FullName -Descending)
+            Sort-Object { Get-ApolloVersionSortKey -Path $_.FullName } -Descending)
         if ($candidates.Count -gt 0) {
             return $candidates[0].FullName
+        }
+    }
+
+    # Microsoft.Azure.ArtifactSigningClientTools install locations.
+    $clientRoots = Get-ApolloExistingDirs -Candidates @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftArtifactSigningClientTools'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\ArtifactSigningClient'),
+        (Join-Path $env:ProgramFiles 'Microsoft\ArtifactSigningClient')
+    )
+    foreach ($root in $clientRoots) {
+        $hit = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'signtool.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'x64' } |
+            Sort-Object { Get-ApolloVersionSortKey -Path $_.FullName } -Descending)
+        if ($hit.Count -gt 0) {
+            return $hit[0].FullName
         }
     }
 
@@ -544,24 +591,100 @@ function Resolve-AzureSigningDlib {
         return (Resolve-Path -LiteralPath $envDlib).Path
     }
 
-    $searchRoots = @(
-        (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftArtifactSigningClientTools'),
-        (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftTrustedSigningClientTools'),
-        (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.trusted.signing.client')
-    )
+    $searchRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @(
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\ArtifactSigningClient'),
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftArtifactSigningClientTools'),
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\MicrosoftTrustedSigningClientTools'),
+            (Join-Path $env:ProgramFiles 'Microsoft\ArtifactSigningClient')
+        )) {
+        $searchRoots.Add($r)
+    }
 
-    foreach ($root in $searchRoots) {
-        if ($root -and (Test-Path -LiteralPath $root)) {
-            $hit = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'Azure.CodeSigning.Dlib.dll' -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match 'x64' } |
-                Sort-Object FullName -Descending)
-            if ($hit.Count -gt 0) {
-                return $hit[0].FullName
+    # NuGet: %USERPROFILE%\.nuget\packages\microsoft.*signing.client\<ver>\bin\x64
+    $nugetPackages = Join-Path $env:USERPROFILE '.nuget\packages'
+    if (Test-Path -LiteralPath $nugetPackages -PathType Container) {
+        foreach ($pkg in @(Get-ChildItem -LiteralPath $nugetPackages -Directory -Filter 'microsoft.*signing.client' -ErrorAction SilentlyContinue)) {
+            foreach ($ver in @(Get-ChildItem -LiteralPath $pkg.FullName -Directory -ErrorAction SilentlyContinue)) {
+                $searchRoots.Add((Join-Path $ver.FullName 'bin\x64'))
             }
         }
     }
 
+    foreach ($root in (Get-ApolloExistingDirs -Candidates @($searchRoots.ToArray()))) {
+        $hit = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'Azure.CodeSigning.Dlib.dll' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'x64' } |
+            Sort-Object { Get-ApolloVersionSortKey -Path $_.FullName } -Descending)
+        if ($hit.Count -gt 0) {
+            return $hit[0].FullName
+        }
+    }
+
     return $null
+}
+
+function Resolve-AzureSigningMetadata {
+    param(
+        [string]$ExplicitMetadata = '',
+        [string]$RepoRootPath = ''
+    )
+
+    # Priority: -AzureSigningMetadata, env APOLLO_AZURE_SIGNING_METADATA, packaging\azure_signing_metadata.json
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitMetadata)) {
+        if (-not (Test-Path -LiteralPath $ExplicitMetadata -PathType Leaf)) {
+            throw "Specified -AzureSigningMetadata file not found: $ExplicitMetadata"
+        }
+        return (Resolve-Path -LiteralPath $ExplicitMetadata).Path
+    }
+
+    $envMeta = $env:APOLLO_AZURE_SIGNING_METADATA
+    if (-not [string]::IsNullOrWhiteSpace($envMeta)) {
+        if (-not (Test-Path -LiteralPath $envMeta -PathType Leaf)) {
+            throw "APOLLO_AZURE_SIGNING_METADATA points to a missing file: $envMeta"
+        }
+        return (Resolve-Path -LiteralPath $envMeta).Path
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($RepoRootPath)) {
+        $local = Join-Path $RepoRootPath 'packaging\azure_signing_metadata.json'
+        if (Test-Path -LiteralPath $local -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $local).Path
+        }
+    }
+
+    return $null
+}
+
+function Assert-AzureSigningMetadataShape {
+    param([Parameter(Mandatory = $true)][string]$MetadataPath)
+
+    # Validates required keys only; never echoes file contents (may be edited to hold sensitive values).
+    try {
+        $meta = Get-Content -LiteralPath $MetadataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    catch {
+        throw "Azure signing metadata is not valid JSON: $MetadataPath"
+    }
+    $missing = @()
+    foreach ($key in @('Endpoint', 'CodeSigningAccountName', 'CertificateProfileName')) {
+        if ($null -eq $meta -or $null -eq $meta.PSObject.Properties[$key] -or [string]::IsNullOrWhiteSpace([string]$meta.$key)) {
+            $missing += $key
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw "Azure signing metadata '$MetadataPath' is missing required key(s): $($missing -join ', ')"
+    }
+}
+
+function Assert-ApolloAuthenticodeValid {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+
+    $sig = Get-AuthenticodeSignature -FilePath $FilePath
+    if ($sig.Status -ne 'Valid') {
+        throw "Authenticode verification failed for '$FilePath': status=$($sig.Status)."
+    }
+    $leaf = Split-Path -Leaf $FilePath
+    Write-Host "[Apollo Signing] Verified $leaf : Authenticode status Valid (signer: $($sig.SignerCertificate.Subject))."
 }
 
 function Invoke-ApolloCodeSign {
@@ -569,40 +692,52 @@ function Invoke-ApolloCodeSign {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string]$ExplicitSignTool = '',
         [string]$MetadataPath = '',
-        [string]$ExplicitDlib = ''
+        [string]$ExplicitDlib = '',
+        [string]$RepoRootPath = ''
     )
 
-    if ([string]::IsNullOrWhiteSpace($ExplicitSignTool) -and [string]::IsNullOrWhiteSpace($MetadataPath)) {
+    $leaf = Split-Path -Leaf $FilePath
+
+    # Explicit parameters fail loudly when wrong; auto-discovery degrades to an unsigned build.
+    $metadata = Resolve-AzureSigningMetadata -ExplicitMetadata $MetadataPath -RepoRootPath $RepoRootPath
+    $signTool = Resolve-SignToolExecutable -ExplicitPath $ExplicitSignTool
+
+    if ([string]::IsNullOrWhiteSpace($signTool)) {
+        Write-Host "[Apollo Signing] Skipping signing of ${leaf}: signtool.exe not found (install Windows SDK or Microsoft.Azure.ArtifactSigningClientTools, or pass -SignToolPath); build stays UNSIGNED."
         return $false
     }
 
-    $signTool = Resolve-SignToolExecutable -ExplicitPath $ExplicitSignTool
-    if ([string]::IsNullOrWhiteSpace($signTool)) {
-        throw 'Code signing requested but signtool.exe was not found on PATH or in Windows Kits 10.'
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($MetadataPath)) {
-        if (-not (Test-Path -LiteralPath $MetadataPath)) {
-            throw "Specified -AzureSigningMetadata file not found: $MetadataPath"
-        }
-        $dlib = Resolve-AzureSigningDlib -ExplicitDlib $ExplicitDlib
-        if ([string]::IsNullOrWhiteSpace($dlib)) {
-            throw 'Azure Artifact Signing requested but Azure.CodeSigning.Dlib.dll was not found. Pass -AzureDlibPath or set AZURE_SIGNING_DLIB_PATH.'
+    if ([string]::IsNullOrWhiteSpace($metadata)) {
+        if ([string]::IsNullOrWhiteSpace($ExplicitSignTool)) {
+            Write-Host "[Apollo Signing] Skipping signing of ${leaf}: no Azure signing metadata (-AzureSigningMetadata, APOLLO_AZURE_SIGNING_METADATA, or packaging\azure_signing_metadata.json); build stays UNSIGNED."
+            return $false
         }
 
-        Write-Host "[Apollo Signing] Signing $(Split-Path -Leaf $FilePath) with Azure Artifact Signing..."
-        & $signTool sign /v /debug /fd SHA256 /tr 'http://timestamp.acs.microsoft.com' /td SHA256 /dlib $dlib /dmdf $MetadataPath $FilePath
+        # Legacy path: explicit -SignToolPath without Azure metadata signs with a certificate from the store.
+        Write-Host "[Apollo Signing] Signing $leaf with signtool.exe (certificate store)..."
+        & $signTool sign /v /a /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 $FilePath
         if ($LASTEXITCODE -ne 0) {
-            throw "Azure Artifact Signing failed for '$FilePath' (exit code $LASTEXITCODE)."
+            throw "signtool.exe failed for '$FilePath' (exit code $LASTEXITCODE)."
         }
+        Assert-ApolloAuthenticodeValid -FilePath $FilePath
         return $true
     }
 
-    Write-Host "[Apollo Signing] Signing $(Split-Path -Leaf $FilePath) with signtool.exe..."
-    & $signTool sign /a /fd SHA256 /tr 'http://timestamp.digicert.com' /td SHA256 $FilePath
-    if ($LASTEXITCODE -ne 0) {
-        throw "signtool.exe failed for '$FilePath' (exit code $LASTEXITCODE)."
+    $dlib = Resolve-AzureSigningDlib -ExplicitDlib $ExplicitDlib
+    if ([string]::IsNullOrWhiteSpace($dlib)) {
+        Write-Host "[Apollo Signing] Skipping signing of ${leaf}: Azure.CodeSigning.Dlib.dll not found (install Microsoft.Azure.ArtifactSigningClientTools, or pass -AzureDlibPath / set AZURE_SIGNING_DLIB_PATH); build stays UNSIGNED."
+        return $false
     }
+
+    Assert-AzureSigningMetadataShape -MetadataPath $metadata
+
+    Write-Host "[Apollo Signing] Signing $leaf with Azure Artifact Signing (metadata: $(Split-Path -Leaf $metadata))..."
+    & $signTool sign /v /fd SHA256 /tr 'http://timestamp.acs.microsoft.com' /td SHA256 /dlib $dlib /dmdf $metadata $FilePath
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure Artifact Signing failed for '$FilePath' (exit code $LASTEXITCODE)."
+    }
+
+    Assert-ApolloAuthenticodeValid -FilePath $FilePath
     return $true
 }
 
@@ -766,7 +901,8 @@ $signedApp = Invoke-ApolloCodeSign `
     -FilePath (Join-Path $StagingDir 'Apollo.exe') `
     -ExplicitSignTool $SignToolPath `
     -MetadataPath $AzureSigningMetadata `
-    -ExplicitDlib $AzureDlibPath
+    -ExplicitDlib $AzureDlibPath `
+    -RepoRootPath $resolvedRepoRoot
 
 # =============================================================================
 # Step 5: Hygiene audit + apollo_bundle_manifest.json
@@ -827,7 +963,8 @@ $signedInstaller = Invoke-ApolloCodeSign `
     -FilePath $installerPath `
     -ExplicitSignTool $SignToolPath `
     -MetadataPath $AzureSigningMetadata `
-    -ExplicitDlib $AzureDlibPath
+    -ExplicitDlib $AzureDlibPath `
+    -RepoRootPath $resolvedRepoRoot
 
 # =============================================================================
 # Step 7: Write SHA-256 sidecar and release_manifest.json

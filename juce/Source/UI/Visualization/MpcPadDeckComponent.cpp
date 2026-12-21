@@ -214,7 +214,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
 
     // Performance row: Note Repeat Latch, Division (1/4..1/64T), Swing (50%..75%), 16L Mode, Quantize (TC)
     noteRepeatToggle.setClickingTogglesState(true);
-    noteRepeatToggle.setTooltip("Note Repeat Latch (hold pad to roll on grid; MPC Studio: Shift+Note Repeat)");
+    noteRepeatToggle.setTooltip("Note Repeat Latch (hold pad to roll on grid; USB pad controllers: Shift+Note Repeat)");
     noteRepeatToggle.onClick = [this]
     {
         const bool latched = noteRepeatToggle.getToggleState();
@@ -266,7 +266,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     addAndMakeVisible(swingCombo);
 
     padMuteToggle.setClickingTogglesState(true);
-    padMuteToggle.setTooltip("Live Pad Mute Mode (Akai MPC Studio Mk2 PAD MUTE): tap pads to mute/unmute live (Shift+Click unmutes all)");
+    padMuteToggle.setTooltip("Live Pad Mute Mode (works with USB MIDI pad controllers, including Akai MPC-style hardware): tap pads to mute/unmute live (Shift+Click unmutes all)");
     padMuteToggle.onClick = [this]
     {
         if (juce::ModifierKeys::getCurrentModifiers().isShiftDown())
@@ -2364,11 +2364,11 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
         syncHardwareLeds();
         const auto divName = mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision());
         if (nr.isLatched())
-            setStatusText("MPC Note Repeat LATCH ON (" + divName + " | Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)");
+            setStatusText("Pad Note Repeat LATCH ON (" + divName + " | Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)");
         else if (nr.isHeld())
-            setStatusText("MPC Note Repeat HELD (" + divName + ")");
+            setStatusText("Pad Note Repeat HELD (" + divName + ")");
         else
-            setStatusText("MPC Note Repeat OFF");
+            setStatusText("Pad Note Repeat OFF");
         return;
     }
 
@@ -2384,7 +2384,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
                 cachedNoteRepeatDivIndex = idx;
                 noteRepeatDivCombo.setSelectedId(idx + 1, juce::dontSendNotification);
             }
-            setStatusText("MPC Touch Strip -> Repeat " + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(div));
+            setStatusText("Pad Touch Strip -> Repeat " + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(div));
         }
         return;
     }
@@ -2403,7 +2403,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             audioEngine.setMpcFullLevelEnabled(fullLevelEnabled);
             updateToggleStyles();
             syncHardwareLeds();
-            setStatusText(fullLevelEnabled ? "MPC Full Level: ON (127)" : "MPC Full Level: OFF (Velocity / Aftertouch)");
+            setStatusText(fullLevelEnabled ? "Pad Full Level: ON (127)" : "Pad Full Level: OFF (Velocity / Aftertouch)");
             break;
         }
         case Action::SixteenLevel:
@@ -2431,12 +2431,12 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             if (sixteenLevelEnabled)
             {
                 const auto lockedCfg = getActivePadSampler().getPadConfig(sixteenLevelPadIndex);
-                setStatusText("MPC 16 Level ON (" + mmg::AkaiMpcController::getSixteenLevelModeName(sixteenLevelMode)
+                setStatusText("Pad 16 Level ON (" + mmg::AkaiMpcController::getSixteenLevelModeName(sixteenLevelMode)
                               + "): " + formatPadCode(sixteenLevelPadIndex, activeBankIndex) + " (" + lockedCfg.name + ")");
             }
             else
             {
-                setStatusText("MPC 16 Level OFF: normal 16-pad kit mode");
+                setStatusText("Pad 16 Level OFF: normal 16-pad kit mode");
             }
             repaint();
             break;
@@ -2447,7 +2447,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             if (audioEngine.isMpcShiftHeld())
             {
                 listeners.call(&Listener::mpcQuantizeTrackRequested, nr.getDivision(), nr.getSwingPercent());
-                setStatusText("MPC Timing Correct applied (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
+                setStatusText("Pad Timing Correct applied (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
                               + " | Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)");
             }
             else
@@ -2458,9 +2458,9 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
                 updateToggleStyles();
                 syncHardwareLeds();
                 setStatusText(nextQ
-                    ? ("MPC Timing Correct ON (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
+                    ? ("Pad Timing Correct ON (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
                        + " | Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)")
-                    : "MPC Timing Correct OFF");
+                    : "Pad Timing Correct OFF");
             }
             break;
         }
@@ -2476,7 +2476,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             syncHardwareLeds();
             const int st = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
             const juce::String stText = (st == 0) ? "0 st" : ((st > 0 ? "+" : "") + juce::String(st) + " st");
-            setStatusText("MPC " + formatBankLabel(activeBankIndex) + " (" + stText + ")");
+            setStatusText("Pad " + formatBankLabel(activeBankIndex) + " (" + stText + ")");
             repaint();
             break;
         }
@@ -2493,7 +2493,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
                 syncHardwareLeds();
                 const int st = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
                 const juce::String stText = (st == 0) ? "0 st" : ((st > 0 ? "+" : "") + juce::String(st) + " st");
-                setStatusText("MPC " + formatBankLabel(activeBankIndex) + " (" + stText + ")");
+                setStatusText("Pad " + formatBankLabel(activeBankIndex) + " (" + stText + ")");
                 repaint();
             }
             break;
@@ -2502,16 +2502,16 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
         {
             const bool nextRec = !stepRecordEnabled;
             setRecordOverdubState(nextRec, false,
-                nextRec ? "MPC Rec ON: pad hits & Note Repeat record into active track"
-                        : "MPC Rec OFF");
+                nextRec ? "Pad Rec ON: pad hits & Note Repeat record into active track"
+                        : "Pad Rec OFF");
             break;
         }
         case Action::Overdub:
         {
             const bool nextOvr = !overdubEnabled;
             setRecordOverdubState(false, nextOvr,
-                nextOvr ? "MPC Overdub ON: layering new hits & Note Repeat over existing track"
-                        : "MPC Overdub OFF");
+                nextOvr ? "Pad Overdub ON: layering new hits & Note Repeat over existing track"
+                        : "Pad Overdub OFF");
             break;
         }
         case Action::Erase:
@@ -2519,7 +2519,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             if (audioEngine.isMpcShiftHeld())
             {
                 audioEngine.stopAllLiveNotes();
-                setStatusText("MPC Shift+Erase: All Notes Off");
+                setStatusText("Pad Shift+Erase: All Notes Off");
             }
             else
             {
@@ -2530,7 +2530,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
                 savePadsToProjectState();
                 syncInspectorFromSelectedPad();
                 syncHardwareLeds();
-                setStatusText("MPC Erase: Reset " + formatPadCode(selectedPadIndex, activeBankIndex) + " to track note");
+                setStatusText("Pad Erase: Reset " + formatPadCode(selectedPadIndex, activeBankIndex) + " to track note");
                 repaint();
             }
             break;
@@ -2562,19 +2562,19 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             break;
         }
         case Action::Locate:
-            setStatusText("MPC Locate: Playhead reset to 0.00s");
+            setStatusText("Pad Locate: Playhead reset to 0.00s");
             break;
         case Action::Play:
-            setStatusText("MPC Play / Pause");
+            setStatusText("Pad Play / Pause");
             break;
         case Action::PlayStart:
-            setStatusText("MPC Play From Start");
+            setStatusText("Pad Play From Start");
             break;
         case Action::Stop:
-            setStatusText("MPC Stop");
+            setStatusText("Pad Stop");
             break;
         case Action::UnmappedButton:
-            setStatusText("MPC Control Button #" + juce::String(value) + " (hardware control)");
+            setStatusText("Pad Control Button #" + juce::String(value) + " (hardware control)");
             break;
         default:
             break;
@@ -2603,7 +2603,7 @@ void MpcPadDeckComponent::mpcPadMuteToggled(int padIndex, bool isMuted)
         finishRecordedHoldForPad(padIndex);
     savePadsToProjectState();
     syncHardwareLeds(true);
-    setStatusText("MPC Pad Mute: " + formatPadCode(padIndex, activeBankIndex) + (isMuted ? " MUTED" : " LIVE"));
+    setStatusText("Pad Mute: " + formatPadCode(padIndex, activeBankIndex) + (isMuted ? " MUTED" : " LIVE"));
     repaint();
 }
 

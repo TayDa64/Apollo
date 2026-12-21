@@ -2385,7 +2385,7 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         activeInstrumentType = InstrumentType::MpcSampleTrack;
         fastApolloAnalogActive.store(false, std::memory_order_release);
         currentInstrumentId = "mpc_pads";
-        currentInstrumentName = "MPC Sample Track";
+        currentInstrumentName = "Sample Pad Track";
         updateInferredBusGroup();
     }
     else if (activeInstrumentType == InstrumentType::MpcSampleTrack)

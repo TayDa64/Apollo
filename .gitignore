@@ -140,3 +140,6 @@ tools/fluidsynth/
 # Exception: never ignore checked-in test fixtures (JSON, MIDI, or audio)
 !tests/fixtures/
 !tests/fixtures/**
+
+# Azure Artifact Signing local metadata (only the .example.json is committed)
+packaging/azure_signing_metadata.json

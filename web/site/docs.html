@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Documentation &amp; Studio Tutorials — Apollo by LikuLabs</title>
-  <meta name="description" content="Official Apollo by LikuLabs user guide and visual step-by-step tutorials: Windows installation, SHA-256 verification, Apollo Pro activation, 12.7 GB Offline AI Model Pack, Arrange &amp; Mixer, Piano Roll, ACE-Step Neural Stems, 16-Pad MPC Chopper, Synth &amp; FX Rack, Auto-Updater, and verified keyboard shortcuts." />
+  <meta name="description" content="Official Apollo by LikuLabs user guide and visual step-by-step tutorials: Windows installation, SHA-256 verification, Apollo Pro activation, 12.7 GB Offline AI Model Pack, Arrange &amp; Mixer, Piano Roll, ACE-Step Neural Stems, 16-Pad Stem Chopper, Synth &amp; FX Rack, Auto-Updater, and verified keyboard shortcuts." />
   <meta name="theme-color" content="#0B0D11" />
   <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
   <link rel="stylesheet" href="styles.css" />
@@ -57,7 +57,7 @@
           <p class="docs-hero-lead">
             Step-by-step walkthroughs grounded in Apollo&rsquo;s native C++/JUCE workstation &mdash; from SHA-256
             verified installation and Bundle 2 offline model setup to multi-track mixing, on-device ACE-Step neural
-            stems, 16-Pad MPC chopping, sound design, and studio export.
+            stems, 16-Pad stem chopping, sound design, and studio export.
           </p>
           <div class="docs-hero-actions">
             <a class="btn btn-primary" href="#quickstart">Start Quick Setup</a>
@@ -102,7 +102,7 @@
             <li><a class="docs-toc-link" href="#activation-models"><span class="docs-toc-num">02</span>Pro Activation &amp; Model Pack</a></li>
             <li><a class="docs-toc-link" href="#tutorial-first-song"><span class="docs-toc-num">03</span>Tutorial 1: Compose &amp; Master</a></li>
             <li><a class="docs-toc-link" href="#tutorial-mixer-recording"><span class="docs-toc-num">04</span>Tutorial 2: Mixer, Piano Roll &amp; Rec</a></li>
-            <li><a class="docs-toc-link" href="#tutorial-stems-mpc"><span class="docs-toc-num">05</span>Tutorial 3: Neural Stems &amp; 16 Pads</a></li>
+            <li><a class="docs-toc-link" href="#tutorial-stems-pads"><span class="docs-toc-num">05</span>Tutorial 3: Neural Stems &amp; 16 Pads</a></li>
             <li><a class="docs-toc-link" href="#tutorial-synth-fx"><span class="docs-toc-num">06</span>Tutorial 4: Synth Suite &amp; FX Rack</a></li>
             <li><a class="docs-toc-link" href="#auto-updater"><span class="docs-toc-num">07</span>SHA-256 Auto-Updater &amp; Upgrades</a></li>
             <li><a class="docs-toc-link" href="#shortcuts-export"><span class="docs-toc-num">08</span>Exporting, Shortcuts &amp; Support</a></li>
@@ -122,7 +122,7 @@
                 <li><a class="docs-toc-link" href="#activation-models" data-toc-link="activation-models"><span class="docs-toc-num">02</span>Pro Activation &amp; Model Pack</a></li>
                 <li><a class="docs-toc-link" href="#tutorial-first-song" data-toc-link="tutorial-first-song"><span class="docs-toc-num">03</span>Tutorial 1: Compose &amp; Master</a></li>
                 <li><a class="docs-toc-link" href="#tutorial-mixer-recording" data-toc-link="tutorial-mixer-recording"><span class="docs-toc-num">04</span>Tutorial 2: Mixer, Piano Roll &amp; Rec</a></li>
-                <li><a class="docs-toc-link" href="#tutorial-stems-mpc" data-toc-link="tutorial-stems-mpc"><span class="docs-toc-num">05</span>Tutorial 3: Neural Stems &amp; 16 Pads</a></li>
+                <li><a class="docs-toc-link" href="#tutorial-stems-pads" data-toc-link="tutorial-stems-pads"><span class="docs-toc-num">05</span>Tutorial 3: Neural Stems &amp; 16 Pads</a></li>
                 <li><a class="docs-toc-link" href="#tutorial-synth-fx" data-toc-link="tutorial-synth-fx"><span class="docs-toc-num">06</span>Tutorial 4: Synth Suite &amp; FX Rack</a></li>
                 <li><a class="docs-toc-link" href="#auto-updater" data-toc-link="auto-updater"><span class="docs-toc-num">07</span>SHA-256 Auto-Updater &amp; Upgrades</a></li>
                 <li><a class="docs-toc-link" href="#shortcuts-export" data-toc-link="shortcuts-export"><span class="docs-toc-num">08</span>Exporting, Shortcuts &amp; Support</a></li>
@@ -168,7 +168,7 @@
                 <strong data-core-size>162 MB</strong> download (<code>169,947,640</code> bytes) that expands to
                 <strong data-core-installed-size>350 MB</strong> installed (<code>366,525,350</code> bytes) &mdash;
                 bundling <code>Apollo.exe</code>, a clean portable Python 3.13 backend, FluidSynth,
-                <code>FluidR3_GM.sf2</code>, native synth &amp; DSP FX engines, and MPC tooling. The optional
+                <code>FluidR3_GM.sf2</code>, native synth &amp; DSP FX engines, and pad-kit tooling. The optional
                 <strong>Bundle 2 (Offline AI Model Pack)</strong> adds <strong data-model-pack-size>12.7 GB</strong>
                 (<code>13,597,961,601</code> bytes; 20 GB free SSD recommended) for 100% local Gemma 4 and ACE-Step v1
                 stems.
@@ -728,19 +728,19 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
             </section>
 
             <!-- ============================================================
-                 CHAPTER 5: TUTORIAL 3 — NEURAL STEMS & 16-PAD MPC CHOPPER
+                 CHAPTER 5: TUTORIAL 3 — NEURAL STEMS & 16-PAD STEM CHOPPER
                  ============================================================ -->
-            <section class="docs-chapter" id="tutorial-stems-mpc">
+            <section class="docs-chapter" id="tutorial-stems-pads">
               <header class="chapter-header">
                 <div class="chapter-eyebrow">
                   <span class="chapter-num">Chapter 05 &middot; Tutorial 3</span>
-                  <span class="pill pill-coral">ACE-Step v1 &amp; MPC Workflow</span>
+                  <span class="pill pill-coral">ACE-Step v1 &amp; 16-Pad Beat Workflow</span>
                 </div>
-                <h2>Tutorial 3: On-Device Neural Stems (ACE-Step) &amp; 16-Pad MPC Chopper</h2>
+                <h2>Tutorial 3: On-Device Neural Stems (ACE-Step) &amp; 16-Pad Stem Chopper</h2>
                 <p class="chapter-summary">
                   Manage your local RTX GPU lifecycle with automatic idle VRAM offload, generate groove-locked ACE-Step
                   stems via <span class="ui-label ui-label-emerald">+ Stem</span>, set click-free zero-crossing loops,
-                  and slice straight onto the 16-Pad MPC deck.
+                  and slice straight onto the 16-Pad Sampler Deck.
                 </p>
               </header>
 
@@ -846,11 +846,11 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                 <div class="shot-bezel">
                   <span class="shot-bezel-left">
                     <span class="shot-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-                    <span class="shot-bezel-title">Neural Stem Studio &amp; 16-Pad MPC Chopper</span>
+                    <span class="shot-bezel-title">Neural Stem Studio &amp; 16-Pad Stem Chopper</span>
                   </span>
                   <span class="shot-zoom-hint">Click to Zoom</span>
                 </div>
-                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Neural Stem Studio &amp; 16-Pad MPC Chopper">
+                <button class="shot-trigger" type="button" data-lightbox-trigger aria-label="Zoom screenshot: Neural Stem Studio &amp; 16-Pad Stem Chopper">
                   <img
                     src="assets/docs/04-stem-studio-chopper.png"
                     width="1600"
@@ -917,7 +917,7 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                 </li>
               </ol>
 
-              <div class="pad-map-grid" aria-label="16-Pad MPC Bank A Default QWERTY Mapping">
+              <div class="pad-map-grid" aria-label="16-Pad Bank A Default QWERTY Mapping">
                 <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A13</span><kbd>1</kbd></div><div class="pad-map-name">Ride</div><div class="pad-map-midi">MIDI 51</div></div>
                 <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A14</span><kbd>2</kbd></div><div class="pad-map-name">Tambourine</div><div class="pad-map-midi">MIDI 54</div></div>
                 <div class="pad-map-cell row-top"><div class="pad-map-top"><span>A15</span><kbd>3</kbd></div><div class="pad-map-name">Cowbell</div><div class="pad-map-midi">MIDI 56</div></div>
@@ -1147,7 +1147,7 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                   In-place updates only touch the Core application directory
                   (<code>%LOCALAPPDATA%\Programs\LikuLabs\Apollo</code>). Your user studio directory at
                   <code>%USERPROFILE%\.apollo\</code> &mdash; including all <code>.mmg</code> projects, custom user
-                  synth presets, <code>.xpm</code> MPC kits, your signed <code>~/.apollo/license_token.json</code>, and
+                  synth presets, <code>.xpm</code> pad kits, your signed <code>~/.apollo/license_token.json</code>, and
                   your entire <strong>12.7 GB</strong> <code>~/.apollo/models/</code> offline AI pack &mdash; stays
                   completely untouched.
                 </p>
@@ -1165,7 +1165,7 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                 </div>
                 <h2>Exporting, Verified Keyboard Shortcuts &amp; Troubleshooting</h2>
                 <p class="chapter-summary">
-                  Export 24-bit WAV masters, live mixes, comped MIDI, stems, and MPC kits, keep Apollo&rsquo;s verified
+                  Export 24-bit WAV masters, live mixes, comped MIDI, stems, and <code>.xpm</code> pad kits, keep Apollo&rsquo;s verified
                   keyboard shortcuts at your fingertips, and reach LikuLabs support whenever you need a hand.
                 </p>
               </header>
@@ -1204,16 +1204,17 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                     <tr>
                       <td><strong>Comped Takes &amp; Separated Stems</strong></td>
                       <td><span class="ui-label">Takes</span> drawer (<code>Export Mastered Comp WAV</code> / <code>Export Comped MIDI</code>) &amp; <span class="ui-label">Files</span> tab</td>
-                      <td>Browse generated master mixes, individual <code>stems/</code> audio renders, and backend-exported MPC <code>.xpj</code> projects right inside <span class="ui-label">Files</span>.</td>
+                      <td>Browse generated master mixes, individual <code>stems/</code> audio renders, and backend-exported <code>.xpj</code> projects right inside <span class="ui-label">Files</span>.</td>
                     </tr>
                     <tr>
-                      <td><strong>MPC <code>.xpm</code> Pad Kits</strong></td>
+                      <td><strong><code>.xpm</code> Pad Kits</strong></td>
                       <td><span class="ui-label">16 Pads</span> Deck &rarr; Kit menu</td>
-                      <td>Save chopped stems and custom drum layouts as reusable <code>.xpm</code> kits compatible with Akai MPC hardware and software.</td>
+                      <td>Save chopped stems and custom drum layouts as reusable <code>.xpm</code> kits for 16-pad sampler hardware and software that read <code>.xpm</code> files.</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
+              <div class="docs-callout docs-callout-emerald" role="note" id="compatibility-disclosure"><div class="docs-callout-title">Hardware Compatibility &amp; Trademarks</div><p>Apollo works with standard 4x4 USB MIDI pad controllers (including Akai MPC-style hardware layouts) and <code>.xpm</code> expansion kits. All third-party trademarks belong to their respective owners; LikuLabs is not affiliated with, sponsored by, or endorsed by inMusic Brands, Inc. or Akai Professional.</p></div>
 
               <h3>Verified Keyboard Shortcuts Cheat Sheet</h3>
               <p>
@@ -1256,6 +1257,21 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                       <td><kbd>L</kbd></td>
                       <td>Global Transport</td>
                       <td>Toggle Loop Playback On / Off</td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Shift</kbd>+<kbd>&uarr;</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>&larr;</kbd></td>
+                      <td>Navigation</td>
+                      <td>Jump to song start (<code>0:00</code>) &mdash; laptop-friendly alternative to <kbd>Home</kbd></td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Shift</kbd>+<kbd>&darr;</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>&rarr;</kbd></td>
+                      <td>Navigation</td>
+                      <td>Jump to track end &mdash; laptop-friendly alternative to <kbd>End</kbd></td>
+                    </tr>
+                    <tr>
+                      <td><kbd>Alt</kbd>+<kbd>&larr;</kbd> / <kbd>Alt</kbd>+<kbd>&rarr;</kbd></td>
+                      <td>Navigation</td>
+                      <td>Jump to active Loop Region start / end (<kbd>Home</kbd>, <kbd>End</kbd>, <kbd>Shift</kbd>+<kbd>Home</kbd> and <kbd>Shift</kbd>+<kbd>End</kbd> still work)</td>
                     </tr>
                     <tr>
                       <td><kbd>Home</kbd> / <kbd>Shift</kbd>+<kbd>Home</kbd></td>
@@ -1314,12 +1330,12 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                     </tr>
                     <tr>
                       <td><kbd>1</kbd>&ndash;<kbd>4</kbd>, <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd>, <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd>, <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd></td>
-                      <td>16-Pad MPC Deck</td>
+                      <td>16-Pad Sampler Deck</td>
                       <td>Trigger Pads A01&ndash;A16 (Bank A) whenever <strong>Pad Keys</strong> toggle is enabled</td>
                     </tr>
                     <tr>
                       <td><kbd>NumLock</kbd> <strong>OFF</strong> + Numpad</td>
-                      <td>16-Pad MPC Deck</td>
+                      <td>16-Pad Sampler Deck</td>
                       <td>Activate Ten-Key Numpad 16-Pad mode (QWERTY pad keys remain active simultaneously)</td>
                     </tr>
                     <tr>

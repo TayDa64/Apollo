@@ -11362,6 +11362,28 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         return true;
     }
     
+    // Shift+Up / Shift+Down: laptop-friendly jump to song start / track end (no Home/End keys needed)
+    if ((key.isKeyCode(juce::KeyPress::upKey) || key.isKeyCode(juce::KeyPress::downKey))
+        && key.getModifiers().isShiftDown() && !key.getModifiers().isCommandDown()
+        && !key.getModifiers().isAltDown())
+    {
+        if (key.isKeyCode(juce::KeyPress::upKey))
+        {
+            audioEngine.setPlaybackPosition(0.0);
+            currentStatus = "At start";
+        }
+        else
+        {
+            const double duration = audioEngine.getTotalDuration();
+            if (duration > 0)
+            {
+                audioEngine.setPlaybackPosition(duration);
+                currentStatus = "At end";
+            }
+        }
+        return true;
+    }
+
     // R: Global Audio Track Record toggle (guarded above against TextEditor & MPC QWERTY pad keys)
     if ((key.getKeyCode() == 'R' || key.getKeyCode() == 'r')
         && !key.getModifiers().isCommandDown() && !key.getModifiers().isAltDown())
@@ -11428,6 +11450,46 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
             : (double)juce::jlimit(40, 240, appState.getBPM());
         double secondsPerBeat = 60.0 / bpm;
         double secondsPerBar = secondsPerBeat * 4.0;  // Assume 4/4 time
+
+        // Laptop-friendly absolute jumps (checked before the relative skips below):
+        //   Ctrl+Shift+Left/Right = song start / track end
+        //   Alt+Left/Right        = active loop region start / end (falls back to song start / track end)
+        {
+            const auto mods = key.getModifiers();
+            const bool isRight = key.isKeyCode(juce::KeyPress::rightKey);
+            const bool ctrlShift = mods.isCommandDown() && mods.isShiftDown();
+            const bool altOnly = mods.isAltDown() && !mods.isCommandDown() && !mods.isShiftDown();
+
+            if (ctrlShift || altOnly)
+            {
+                const bool useLoop = altOnly && timelineComponent && timelineComponent->hasLoopRegion();
+                if (isRight)
+                {
+                    const double duration = audioEngine.getTotalDuration();
+                    if (useLoop)
+                    {
+                        audioEngine.setPlaybackPosition(timelineComponent->getLoopRegionEnd());
+                        currentStatus = "At loop end";
+                    }
+                    else if (duration > 0)
+                    {
+                        audioEngine.setPlaybackPosition(duration);
+                        currentStatus = "At end";
+                    }
+                }
+                else if (useLoop)
+                {
+                    audioEngine.setPlaybackPosition(timelineComponent->getLoopRegionStart());
+                    currentStatus = "At loop start";
+                }
+                else
+                {
+                    audioEngine.setPlaybackPosition(0.0);
+                    currentStatus = "At start";
+                }
+                return true;
+            }
+        }
         
         double skipAmount;
         juce::String skipType;

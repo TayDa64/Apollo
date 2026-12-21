@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Apollo by LikuLabs — The Agentic Neural-First DAW for Windows</title>
-  <meta name="description" content="Apollo is the local-first, agentic neural DAW for Windows 10/11. Multi-track Arrange &amp; Mixer, 16-Pad MPC Stem Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP Producer Agent, and On-Device ACE-Step Neural Stems." />
+  <meta name="description" content="Apollo is the local-first, agentic neural DAW for Windows 10/11. Multi-track Arrange &amp; Mixer, 16-Pad Stem Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP Producer Agent, and On-Device ACE-Step Neural Stems." />
   <meta name="theme-color" content="#0B0D11" />
   <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
   <link rel="stylesheet" href="styles.css" />
@@ -55,7 +55,7 @@
 
           <p class="lead">
             Compose, chop, mix, and master in a native C++/JUCE studio built around real producer workflows:
-            Multi-track Arrange &amp; Mixer, 16-Pad MPC Stem Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP
+            Multi-track Arrange &amp; Mixer, 16-Pad Stem Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP
             Producer Agent, and On-Device ACE-Step Neural Stems &mdash; with zero cloud lock-in.
           </p>
 
@@ -138,7 +138,7 @@
 
             <div class="rack-lower">
               <div class="mpc-mini">
-                <div class="mpc-mini-label">16-Pad MPC Chopper</div>
+                <div class="mpc-mini-label">16-Pad Stem Chopper</div>
                 <div class="mpc-pad-grid" aria-hidden="true">
                   <div class="mpc-pad lit-coral"></div>
                   <div class="mpc-pad lit-coral"></div>
@@ -212,13 +212,12 @@
           <article class="card feature-card">
             <div class="feature-badge-row">
               <span class="feature-icon" style="color: var(--accent-coral-bright);">02</span>
-              <span class="pill pill-coral">MPC Workflow</span>
+              <span class="pill pill-coral">16-Pad Beat Workflow</span>
             </div>
-            <h3>16-Pad MPC Sampler &amp; Stem Chopper</h3>
+            <h3>16-Pad Sampler &amp; Stem Chopper</h3>
             <p>
               Slice audio stems into transient or bar-synced chops across a 16-pad velocity deck with Note Repeat,
-              Akai MPC controller support, <code>.xpm</code> expansion kit loading, and direct Akai MPC
-              <code>.xpj</code> project export.
+              4x4 USB MIDI pad controller support, <code>.xpm</code> expansion kit loading, and direct\r\n              <code>.xpj</code> project export.
             </p>
             <div class="feature-specs">
               <span class="spec-chip">16-Pad Deck</span>
@@ -364,7 +363,7 @@
 
             <ul class="plan-features">
               <li><span class="check-mark" aria-hidden="true">+</span>Full Multi-Track DAW, Piano Roll &amp; Studio Mixer</li>
-              <li><span class="check-mark" aria-hidden="true">+</span>16-Pad MPC Sampler, Stem Chopper &amp; .XPJ Export</li>
+              <li><span class="check-mark" aria-hidden="true">+</span>16-Pad Sampler, Stem Chopper &amp; .XPJ Export</li>
               <li><span class="check-mark" aria-hidden="true">+</span>Built-In Synth Suite, SF2/SFZ, FluidR3_GM &amp; VST3 Host</li>
               <li><span class="check-mark" aria-hidden="true">+</span>ACP &amp; BYOK Producer Agent (OpenAI, Anthropic, xAI, Google)</li>
               <li><span class="check-mark" aria-hidden="true">+</span>Ad-supported generation wait cards (music-creator sponsors)</li>
@@ -548,7 +547,7 @@
             <ul class="plan-features">
               <li><span class="check-mark check-cyan" aria-hidden="true">+</span><code>apollo-colab-kit</code> pure-Python SFT &amp; GRPO training/fine-tuning suite</li>
               <li><span class="check-mark check-cyan" aria-hidden="true">+</span>JSON-RPC, OSC, ACP &amp; MCP automation CLI and schema SDK</li>
-              <li><span class="check-mark check-cyan" aria-hidden="true">+</span>Custom MPC expansion, SoundFont &amp; neural verifier toolkit</li>
+              <li><span class="check-mark check-cyan" aria-hidden="true">+</span>Custom .xpm expansion, SoundFont &amp; neural verifier toolkit</li>
             </ul>
 
             <div class="plan-footer">
@@ -596,7 +595,7 @@
               </div>
               <h3 class="sysreq-title">Bundle 1 &mdash; Apollo Core</h3>
               <p class="sysreq-subtitle">
-                Full Windows studio (Arrange, Mixer, 16-Pad MPC Chopper, Synths, SF2/SFZ, VST3) using ACP CLI or BYOK
+                Full Windows studio (Arrange, Mixer, 16-Pad Stem Chopper, Synths, SF2/SFZ, VST3) using ACP CLI or BYOK
                 for the Producer Agent.
               </p>
             </div>
@@ -737,7 +736,7 @@
             <h3 style="margin: 12px 0 6px; font-family: var(--font-display);">Apollo Core Installer</h3>
             <p style="margin: 0; color: var(--text-secondary); font-size: 0.93rem;">
               Self-contained Windows 10/11 64-bit installer bundling <code>Apollo.exe</code>, portable Python 3.13
-              runtime, FluidSynth, <code>FluidR3_GM.sf2</code>, native synth/FX engines, and MPC tooling.
+              runtime, FluidSynth, <code>FluidR3_GM.sf2</code>, native synth/FX engines, and pad-kit tooling.
             </p>
             <div class="bundle-meta-row">
               <span class="spec-chip" data-core-filename>ApolloSetup-v1.0.0.exe</span>
@@ -903,8 +902,14 @@
           <details class="faq-item">
             <summary>Who owns the beats, MIDI, and audio stems I create?</summary>
             <div class="faq-answer">
-              You do &mdash; 100%. LikuLabs claims zero copyright or royalties over any MIDI, WAV audio, stems, or MPC
-              projects you produce in Apollo Core, Pro, Founder&rsquo;s Lifetime, or Studio.
+              You do &mdash; 100%. LikuLabs claims zero copyright or royalties over any MIDI, WAV audio, stems, or sample pad projects you produce in Apollo Core, Pro, Founder&rsquo;s Lifetime, or Studio.
+            </div>
+          </details>
+
+          <details class="faq-item" id="compatibility-disclosure">
+            <summary>Which pad controllers and hardware does Apollo work with?</summary>
+            <div class="faq-answer">
+              Apollo works with standard 4x4 USB MIDI pad controllers (including Akai MPC-style hardware layouts) and <code>.xpm</code> expansion kits. All third-party trademarks belong to their respective owners; LikuLabs is not affiliated with, sponsored by, or endorsed by inMusic Brands, Inc. or Akai Professional.
             </div>
           </details>
 

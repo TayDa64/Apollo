@@ -650,7 +650,7 @@ StudioBrowserComponent::StudioBrowserComponent()
     markOutButton.addMouseListener(this, false);
 
     setupBridgeBtn(sendToSamplerButton, AppColours::surfaceRaised,
-                   "Send current URL & live timestamp (or In/Out marks) to MPC Live Sampler",
+                   "Send current URL & live timestamp (or In/Out marks) to 16-Pad Live Sampler",
                    [this]() {
                        probeMediaThenRun([this]() { performSendToSampler(); });
                    });
