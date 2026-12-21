@@ -6,14 +6,14 @@
   "version": "1.0.0",
   "latest_version": "1.0.0",
   "channel": "stable",
-  "released_at": "2026-12-18T22:08:28Z",
+  "released_at": "2026-12-21T15:11:32Z",
   "platform": "windows-x64",
   "minimum_os": "Windows 10 (21H2+) or Windows 11 (64-bit)",
   "downloads_base_url": "https://downloads.likulabs.cloud",
   "api_base_url": "https://apollo-license-api.liku408.workers.dev",
   "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
-  "sha256": "3bbbc17dd57370898a4575326550a034343ec69ccf1db1d9a9132567bb5577b4",
-  "size_bytes": 169947640,
+  "sha256": "a7fb0cd0ce3199525e9c38d1c3cd98a4a117213126f990074948178ce85bfd7d",
+  "size_bytes": 169975168,
   "release_notes": "Apollo v1.0.0 Holiday Launch Release — Native Windows DAW, 16-Pad Stem Chopper, Multi-Engine Synth Suite, Local Gemma 4 / ACP Producer Agent, and On-Device ACE-Step Neural Stems.",
   "sponsor_feed_url": "https://likulabs-apollo.pages.dev/assets/sponsor_feed_v1.json",
   "core": {
@@ -22,9 +22,9 @@
     "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
     "estimated_size_mb": 162,
     "installed_size_mb": 350,
-    "size_bytes": 169947640,
-    "installed_size_bytes": 366525350,
-    "sha256": "3bbbc17dd57370898a4575326550a034343ec69ccf1db1d9a9132567bb5577b4",
+    "size_bytes": 169975168,
+    "installed_size_bytes": 366540982,
+    "sha256": "a7fb0cd0ce3199525e9c38d1c3cd98a4a117213126f990074948178ce85bfd7d",
     "min_os": "Windows 10 (21H2+) or Windows 11 (64-bit)"
   },
   "model_pack": {
@@ -45,13 +45,13 @@
       "url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
       "download_url": "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
       "api_endpoint": "/v1/downloads/core",
-      "size_bytes": 169947640,
-      "installed_size_bytes": 366525350,
+      "size_bytes": 169975168,
+      "installed_size_bytes": 366540982,
       "estimated_size_mb": 162,
       "installed_size_mb": 350,
       "size_display": "162 MB",
       "installed_size_display": "350 MB",
-      "sha256": "3bbbc17dd57370898a4575326550a034343ec69ccf1db1d9a9132567bb5577b4",
+      "sha256": "a7fb0cd0ce3199525e9c38d1c3cd98a4a117213126f990074948178ce85bfd7d",
       "requires_license": false,
       "auto_updater": "SHA-256 verified in-app updater via /v1/manifest",
       "system_requirements": {
@@ -62,7 +62,7 @@
         "gpu": "Not required (integrated or discrete graphics; ACP CLI or BYOK for Producer Agent)",
         "audio": "Built-in Windows WASAPI or ASIO audio interface"
       },
-      "signature_note": "Verify SHA-256 checksum prior to launch. In-app auto-updater verifies SHA-256 automatically."
+      "signature_note": "Authenticode-signed with Microsoft Azure Artifact Signing (publisher: Eshetie Liku). Verify the SHA-256 checksum prior to launch; the in-app auto-updater verifies SHA-256 automatically."
     },
     "offline_models": {
       "id": "apollo_offline_models",

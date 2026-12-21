@@ -613,7 +613,7 @@ function Resolve-AzureSigningDlib {
 
     foreach ($root in (Get-ApolloExistingDirs -Candidates @($searchRoots.ToArray()))) {
         $hit = @(Get-ChildItem -LiteralPath $root -Recurse -Filter 'Azure.CodeSigning.Dlib.dll' -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'x64' } |
+            Where-Object { $_.FullName -match 'x64' -or $_.DirectoryName -match 'ArtifactSigningClient' } |
             Sort-Object { Get-ApolloVersionSortKey -Path $_.FullName } -Descending)
         if ($hit.Count -gt 0) {
             return $hit[0].FullName

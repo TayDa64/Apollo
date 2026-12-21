@@ -546,7 +546,7 @@ test("G23E-D1.4: manifest.json aligns with /v1/manifest schema and web/site stil
   assert.ok(manifest.download_url.endsWith("/v1/downloads/core"));
   assert.equal(manifest.core.estimated_size_mb, 162);
   assert.equal(manifest.core.installed_size_mb, 350);
-  assert.equal(manifest.core.size_bytes, 169947640);
+  assert.equal(manifest.core.size_bytes, 169975168);
   assert.match(manifest.core.sha256, /^[a-f0-9]{64}$/);
   assert.equal(manifest.model_pack.estimated_size_gb, 12.7);
   assert.equal(manifest.model_pack.size_bytes, 13597961601);
