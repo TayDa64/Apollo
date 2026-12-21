@@ -34,14 +34,14 @@
   //   - STRIPE_WEBHOOK_SECRET
   //   - LICENSE_SIGNING_SECRET
   "vars": {
-    "ENVIRONMENT": "sandbox",
+    "ENVIRONMENT": "production",
     "SITE_ORIGIN": "https://likulabs-apollo.pages.dev",
     "ALLOWED_ORIGINS": "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud",
     "ENABLE_AUTOMATIC_TAX": "false",
-    "STRIPE_PRODUCT_ID": "prod_VpSZxbrPOmAjHA",
-    "STRIPE_PRICE_PRO_MONTHLY": "price_1UnnerRV6rqYeqQEZ7Mk8DPT",
-    "STRIPE_PRICE_PRO_ANNUAL": "price_1UnnerRV6rqYeqQEI1KciYnV",
-    "STRIPE_PRICE_FOUNDER_LIFETIME": "price_1UnnerRV6rqYeqQEGhZSJJKa",
+    "STRIPE_PRODUCT_ID": "prod_VqwLghwO6BIqIe",
+    "STRIPE_PRICE_PRO_MONTHLY": "price_1UpESiRi1Ut8a9igTmhvv52C",
+    "STRIPE_PRICE_PRO_ANNUAL": "price_1UpETHRi1Ut8a9igHKKd4a7x",
+    "STRIPE_PRICE_FOUNDER_LIFETIME": "price_1UpETVRi1Ut8a9igxjkITnhX",
     "MODEL_PACK_OBJECT_KEY": "Apollo-Offline-Models-v1.0.0.zip",
     "MODEL_PACK_MANIFEST_KEY": "model_pack_manifest.json",
     "SPONSOR_FEED_OBJECT_KEY": "sponsor_feed_v1.json"

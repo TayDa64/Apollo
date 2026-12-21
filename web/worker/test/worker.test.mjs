@@ -1028,10 +1028,11 @@ test("G23B-01.9: wrangler.jsonc locks exact Cloudflare/Stripe resource IDs with 
   ]);
 
   assert.equal(cfg.vars.SITE_ORIGIN, "https://likulabs-apollo.pages.dev");
-  assert.equal(cfg.vars.STRIPE_PRODUCT_ID, "prod_VpSZxbrPOmAjHA");
-  assert.equal(cfg.vars.STRIPE_PRICE_PRO_MONTHLY, "price_1UnnerRV6rqYeqQEZ7Mk8DPT");
-  assert.equal(cfg.vars.STRIPE_PRICE_PRO_ANNUAL, "price_1UnnerRV6rqYeqQEI1KciYnV");
-  assert.equal(cfg.vars.STRIPE_PRICE_FOUNDER_LIFETIME, "price_1UnnerRV6rqYeqQEGhZSJJKa");
+  assert.equal(cfg.vars.ENVIRONMENT, "production");
+  assert.equal(cfg.vars.STRIPE_PRODUCT_ID, "prod_VqwLghwO6BIqIe");
+  assert.equal(cfg.vars.STRIPE_PRICE_PRO_MONTHLY, "price_1UpESiRi1Ut8a9igTmhvv52C");
+  assert.equal(cfg.vars.STRIPE_PRICE_PRO_ANNUAL, "price_1UpETHRi1Ut8a9igHKKd4a7x");
+  assert.equal(cfg.vars.STRIPE_PRICE_FOUNDER_LIFETIME, "price_1UpETVRi1Ut8a9igxjkITnhX");
   assert.equal(cfg.vars.ENABLE_AUTOMATIC_TAX, "false");
 
   // Confirm secret keys are NEVER present inside vars
