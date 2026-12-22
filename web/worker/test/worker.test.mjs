@@ -1027,7 +1027,7 @@ test("G23B-01.9: wrangler.jsonc locks exact Cloudflare/Stripe resource IDs with 
     { binding: "APOLLO_DOWNLOADS", bucket_name: "apollo-downloads" },
   ]);
 
-  assert.equal(cfg.vars.SITE_ORIGIN, "https://likulabs-apollo.pages.dev");
+  assert.equal(cfg.vars.SITE_ORIGIN, "https://apollo.likulabs.cloud");
   assert.equal(cfg.vars.ENVIRONMENT, "production");
   assert.equal(cfg.vars.STRIPE_PRODUCT_ID, "prod_VqwLghwO6BIqIe");
   assert.equal(cfg.vars.STRIPE_PRICE_PRO_MONTHLY, "price_1UpESiRi1Ut8a9igTmhvv52C");

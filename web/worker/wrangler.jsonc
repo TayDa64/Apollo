@@ -35,7 +35,7 @@
   //   - LICENSE_SIGNING_SECRET
   "vars": {
     "ENVIRONMENT": "production",
-    "SITE_ORIGIN": "https://likulabs-apollo.pages.dev",
+    "SITE_ORIGIN": "https://apollo.likulabs.cloud",
     "ALLOWED_ORIGINS": "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud",
     "ENABLE_AUTOMATIC_TAX": "false",
     "STRIPE_PRODUCT_ID": "prod_VqwLghwO6BIqIe",
