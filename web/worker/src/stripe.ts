@@ -146,6 +146,7 @@ function isSafeReturnUrl(candidate: string, env: WorkerEnv): boolean {
       const allowed = new Set<string>([
         "https://likulabs-apollo.pages.dev",
         "https://apollo.likulabs.cloud",
+        "https://apollo.likulabs.com",
         resolveSiteOrigin(env),
       ]);
       for (const item of (env.ALLOWED_ORIGINS || "").split(",")) {

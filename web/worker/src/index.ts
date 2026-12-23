@@ -35,6 +35,7 @@ const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://likulabs-apollo.pages.dev",
   "https://apollo.likulabs.cloud",
+  "https://apollo.likulabs.com",
 ];
 
 const LOCALHOST_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(?::(\d{1,5}))?$/;
@@ -54,6 +55,7 @@ export interface ParsedByteRange {
  * Resolves whether the incoming `Origin` header is explicitly allowed by strict CORS policy:
  *   - https://likulabs-apollo.pages.dev
  *   - https://apollo.likulabs.cloud
+ *   - https://apollo.likulabs.com
  *   - env.SITE_ORIGIN / env.ALLOWED_ORIGINS
  *   - http://localhost[:port] and http://127.0.0.1[:port]
  */

@@ -899,6 +899,7 @@ export function buildDefaultSponsorFeed(): SponsorFeedV1 {
     allowed_click_hosts: [
       "likulabs-apollo.pages.dev",
       "apollo.likulabs.cloud",
+      "apollo.likulabs.com",
       "pluginboutique.com",
       "splice.com",
       "sweetwater.com",

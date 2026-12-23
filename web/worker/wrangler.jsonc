@@ -28,6 +28,12 @@
       "bucket_name": "apollo-downloads"
     }
   ],
+  "routes": [
+    {
+      "pattern": "api.likulabs.com",
+      "custom_domain": true
+    }
+  ],
   // Non-secret runtime configuration only.
   // Set secrets via `wrangler secret put`:
   //   - STRIPE_SECRET_KEY
@@ -35,8 +41,8 @@
   //   - LICENSE_SIGNING_SECRET
   "vars": {
     "ENVIRONMENT": "production",
-    "SITE_ORIGIN": "https://apollo.likulabs.cloud",
-    "ALLOWED_ORIGINS": "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud",
+    "SITE_ORIGIN": "https://apollo.likulabs.com",
+    "ALLOWED_ORIGINS": "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud,https://apollo.likulabs.com",
     "ENABLE_AUTOMATIC_TAX": "false",
     "STRIPE_PRODUCT_ID": "prod_VqwLghwO6BIqIe",
     "STRIPE_PRICE_PRO_MONTHLY": "price_1UpESiRi1Ut8a9igTmhvv52C",

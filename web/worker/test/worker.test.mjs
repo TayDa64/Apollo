@@ -206,6 +206,7 @@ test("G23B-01.1: GET /health and strict CORS middleware", async () => {
   // Allowed production custom domain & localhost origins
   for (const origin of [
     "https://apollo.likulabs.cloud",
+    "https://apollo.likulabs.com",
     "http://localhost:5173",
     "http://127.0.0.1:8787",
   ]) {
@@ -280,8 +281,12 @@ test("G23B-01.2: POST /v1/checkout/session maps sandbox prices & gates automatic
   assert.equal(capturedCalls[0].body.get("customer_email"), "producer@likulabs.cloud");
   assert.equal(capturedCalls[0].body.get("automatic_tax[enabled]"), null);
 
-  // Founder's Holiday Lifetime with live automatic_tax enabled
-  const envLive = createTestEnv({ ENVIRONMENT: "production", ENABLE_AUTOMATIC_TAX: "true" });
+  // Founder's Holiday Lifetime with live automatic_tax enabled & apollo.likulabs.com SITE_ORIGIN
+  const envLive = createTestEnv({
+    ENVIRONMENT: "production",
+    ENABLE_AUTOMATIC_TAX: "true",
+    SITE_ORIGIN: "https://apollo.likulabs.com",
+  });
   const founderRes = await handleRequest(
     makeRequest("/v1/checkout/session", {
       method: "POST",
@@ -300,6 +305,11 @@ test("G23B-01.2: POST /v1/checkout/session maps sandbox prices & gates automatic
   assert.equal(capturedCalls[1].body.get("line_items[0][price]"), "price_1UnnerRV6rqYeqQEGhZSJJKa");
   assert.equal(capturedCalls[1].body.get("customer_creation"), "always");
   assert.equal(capturedCalls[1].body.get("automatic_tax[enabled]"), "true");
+  assert.equal(
+    capturedCalls[1].body.get("success_url"),
+    "https://apollo.likulabs.com/success.html?session_id={CHECKOUT_SESSION_ID}",
+  );
+  assert.equal(capturedCalls[1].body.get("cancel_url"), "https://apollo.likulabs.com/#pricing");
 
   // Annual price mapping
   const annualRes = await handleRequest(
@@ -486,6 +496,35 @@ test("G23B-01.4: Founder Lifetime minting, Billing Portal, and charge.refunded r
   assert.equal(
     capturedPortalBody.get("return_url"),
     "https://likulabs-apollo.pages.dev/support.html",
+  );
+
+  // Billing portal accepts https://apollo.likulabs.com return_url via default allowlist
+  let capturedComPortalBody = null;
+  const comPortalRes = await handleRequest(
+    makeRequest("/v1/billing/portal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        license_key: checkoutResult.license_key,
+        return_url: "https://apollo.likulabs.com/support.html",
+      }),
+    }),
+    env,
+    undefined,
+    {
+      fetchImpl: async (_url, init) => {
+        capturedComPortalBody = new URLSearchParams(init.body);
+        return new Response(
+          JSON.stringify({ id: "bps_124", url: "https://billing.stripe.com/p/session/bps_124" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    },
+  );
+  assert.equal(comPortalRes.status, 200);
+  assert.equal(
+    capturedComPortalBody.get("return_url"),
+    "https://apollo.likulabs.com/support.html",
   );
 
   // Activate Founder license on a PC
@@ -939,6 +978,7 @@ test("G23B-01.8: GET /v1/sponsor-feed matches SponsorFeedTypes.h contract (fallb
 
   assert.equal(feed.schema_version, "sponsor_feed_v1");
   assert.ok(Array.isArray(feed.allowed_click_hosts) && feed.allowed_click_hosts.length > 0);
+  assert.ok(feed.allowed_click_hosts.includes("apollo.likulabs.com"));
   assert.ok(Array.isArray(feed.slots) && feed.slots.length >= 7);
 
   const allowedDisclosure = new Set([
@@ -1026,8 +1066,15 @@ test("G23B-01.9: wrangler.jsonc locks exact Cloudflare/Stripe resource IDs with 
   assert.deepEqual(cfg.r2_buckets, [
     { binding: "APOLLO_DOWNLOADS", bucket_name: "apollo-downloads" },
   ]);
+  assert.deepEqual(cfg.routes, [
+    { pattern: "api.likulabs.com", custom_domain: true },
+  ]);
 
-  assert.equal(cfg.vars.SITE_ORIGIN, "https://apollo.likulabs.cloud");
+  assert.equal(cfg.vars.SITE_ORIGIN, "https://apollo.likulabs.com");
+  assert.equal(
+    cfg.vars.ALLOWED_ORIGINS,
+    "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud,https://apollo.likulabs.com",
+  );
   assert.equal(cfg.vars.ENVIRONMENT, "production");
   assert.equal(cfg.vars.STRIPE_PRODUCT_ID, "prod_VqwLghwO6BIqIe");
   assert.equal(cfg.vars.STRIPE_PRICE_PRO_MONTHLY, "price_1UpESiRi1Ut8a9igTmhvv52C");
