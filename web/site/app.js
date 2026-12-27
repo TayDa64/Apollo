@@ -1266,6 +1266,9 @@
 
     const audio = typeof Audio === "function" ? new Audio() : null;
     if (audio) audio.preload = "metadata";
+    window.APOLLO_RADIO_PAUSE = function () {
+      if (audio && !audio.paused) audio.pause();
+    };
 
     const miniEl = document.getElementById("radio-mini-player");
     const miniArt = document.getElementById("radio-mini-art");
@@ -1447,7 +1450,9 @@
         '<p class="radio-featured-notes">' + esc(top.notes || "Original Apollo creator submission streaming over R2.") + "</p>" +
         '<div class="radio-featured-actions">' +
         '<button type="button" class="btn btn-primary btn-sm" id="radio-hero-play">' + (isPlaying ? "\u23F8 Pause #1 Track" : "\u25B6 Play #1 Track") + "</button>" +
+        '<button type="button" class="btn btn-secondary btn-sm" id="radio-hero-remix">' + (top.hasStems || top.hasMidi ? "\u2699 Remix Stems &amp; MIDI" : "\u2699 Open Remix Studio") + "</button>" +
         '<button type="button" class="radio-vote-pill' + (top.userVoted ? " is-voted" : "") + '" id="radio-hero-vote">\u25B2 ' + esc(top.voteCount) + " Votes</button>" +
+        (top.remixCount > 0 ? '<span class="radio-kit-badge">' + esc(top.remixCount) + ' remix' + (top.remixCount === 1 ? "" : "es") + "</span>" : "") +
         "</div>" +
         "</div>";
 
@@ -1459,6 +1464,14 @@
             else audio.pause();
           } else {
             playTrackByIndex(0);
+          }
+        });
+      }
+      const heroRemix = document.getElementById("radio-hero-remix");
+      if (heroRemix) {
+        heroRemix.addEventListener("click", function () {
+          if (window.APOLLO_REMIX_WORKBENCH && typeof window.APOLLO_REMIX_WORKBENCH.openTrack === "function") {
+            window.APOLLO_REMIX_WORKBENCH.openTrack(top.id, loadChart);
           }
         });
       }
@@ -1551,6 +1564,14 @@
             esc(t.title) +
             "</div>" +
             (isPlaying ? '<span class="radio-eq-bars" aria-label="Playing"><span></span><span></span><span></span></span>' : "") +
+            (t.hasStems && t.hasMidi
+              ? '<span class="radio-kit-badge">4 Stems + MIDI</span>'
+              : t.hasStems
+                ? '<span class="radio-kit-badge">' + esc(t.stemCount) + ' Stems</span>'
+                : t.hasMidi
+                  ? '<span class="radio-kit-badge">MIDI</span>'
+                  : "") +
+            (t.parentTrackTitle ? '<span class="radio-remix-origin">Remix of ' + esc(t.parentTrackTitle) + "</span>" : "") +
             "</div>" +
             '<div class="radio-track-meta">' +
             "<strong>" +
@@ -1570,6 +1591,12 @@
             "</span>" +
             "</div>" +
             (t.notes ? '<p class="radio-track-notes">' + esc(t.notes) + "</p>" : "") +
+            '<div class="radio-card-actions">' +
+            '<button type="button" class="radio-remix-btn" data-remix-track="' + esc(t.id) + '">' +
+            (t.hasStems || t.hasMidi ? "\u2699 Remix Stems &amp; Notes" : "\u2699 Remix &amp; Download") +
+            (t.remixCount > 0 ? " (" + esc(t.remixCount) + ")" : "") +
+            "</button>" +
+            "</div>" +
             "</div>" +
             '<div class="radio-vote-col">' +
             '<button type="button" class="radio-vote-pill' +
@@ -1606,6 +1633,14 @@
       listEl.querySelectorAll("[data-vote-track]").forEach(function (btn) {
         btn.addEventListener("click", function () {
           voteTrack(btn.dataset.voteTrack);
+        });
+      });
+
+      listEl.querySelectorAll("[data-remix-track]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          if (window.APOLLO_REMIX_WORKBENCH && typeof window.APOLLO_REMIX_WORKBENCH.openTrack === "function") {
+            window.APOLLO_REMIX_WORKBENCH.openTrack(btn.dataset.remixTrack, loadChart);
+          }
         });
       });
     }

@@ -13,6 +13,7 @@ const SITE_DIR = __dirname;
 const REQUIRED_FILES = [
   "index.html",
   "radio.html",
+  "remix.js",
   "styles.css",
   "app.js",
   "docs.html",
@@ -1351,4 +1352,69 @@ test("G23P5-01.1: radio.html and unified Apollo chevron page switcher are wired 
   assert.ok(js.includes('authApi.readSharedTheme("pastel")'), "app.js must read shared theme string from LIKULABS_AUTH");
   assert.ok(js.includes("authApi.writeSharedTheme(themePref)"), "app.js must write string themePref to LIKULABS_AUTH");
   assert.equal(js.includes("writeSharedTheme({"), false, "app.js must not pass an object to writeSharedTheme");
+});
+
+test("G23P5-01.2: remix.js SMF MIDI parser/encoder, key transposer, ZIP bundler, and radio.html Workbench DOM contract", async () => {
+  const radioHtml = readSiteFile("radio.html");
+  for (const id of [
+    "remix-workbench",
+    "wb-play-btn",
+    "wb-bpm-slider",
+    "wb-tr-down",
+    "wb-tr-up",
+    "wb-stems-host",
+    "wb-piano-canvas",
+    "wb-dl-midi",
+    "wb-dl-zip",
+    "wb-dl-wav",
+    "wb-pub-form"
+  ]) {
+    assert.ok(radioHtml.includes(`id="${id}"`), `radio.html missing Remix Workbench id="${id}"`);
+  }
+  assert.ok(/src="remix\.js\?v=/.test(radioHtml), "radio.html must load cache-busted remix.js");
+
+  const remixJs = readSiteFile("remix.js");
+  const script = new vm.Script(remixJs, { filename: "remix.js" });
+  const sandbox = { window: {}, TextEncoder, TextDecoder, Blob, Uint8Array, Uint32Array, DataView };
+  script.runInNewContext(sandbox);
+  const helpers = sandbox.window.APOLLO_REMIX_HELPERS;
+  assert.ok(helpers, "remix.js must expose window.APOLLO_REMIX_HELPERS");
+
+  assert.equal(helpers.midiNoteName(60), "C4");
+  assert.equal(helpers.transposeKeyLabel("F Dorian", 2), "G Dorian");
+  assert.equal(helpers.transposeKeyLabel("Bb Major", -1), "A Major");
+
+  // Round-trip SMF MIDI encode -> parse with BPM change & +2 semitone transpose (drums channel 9 stays untransposed)
+  const model = {
+    ticksPerBeat: 480,
+    bpm: 84,
+    loopBars: 4,
+    tracks: [
+      { id: "drums", label: "Kit", channel: 9, program: 0, notes: [{ startTick: 0, durationTick: 120, pitch: 36, velocity: 100 }] },
+      { id: "keys", label: "Rhodes", channel: 1, program: 4, notes: [{ startTick: 0, durationTick: 480, pitch: 60, velocity: 96 }] }
+    ]
+  };
+  const encoded = helpers.encodeMidi(model, 96, 2);
+  assert.equal(encoded[0], 0x4d); // 'M'
+  assert.equal(encoded[1], 0x54); // 'T'
+  assert.equal(encoded[2], 0x68); // 'h'
+  assert.equal(encoded[3], 0x64); // 'd'
+  const reparsed = helpers.parseMidi(encoded);
+  assert.ok(reparsed, "encodeMidi output must parse cleanly via parseMidi");
+  assert.equal(reparsed.bpm, 96);
+  const drumsTrack = reparsed.tracks.find((t) => t.id === "drums");
+  const keysTrack = reparsed.tracks.find((t) => t.id === "keys");
+  assert.equal(drumsTrack.notes[0].pitch, 36, "Drums must remain untransposed");
+  assert.equal(keysTrack.notes[0].pitch, 62, "Melodic track must transpose +2 semitones (60 -> 62)");
+
+  // Pure-JS PKZIP bundler integrity
+  const zipBlob = helpers.buildZip([
+    { name: "remix.mid", data: encoded },
+    { name: "recipe.json", data: new TextEncoder().encode('{"ok":true}') }
+  ]);
+  const zipBytes = new Uint8Array(await zipBlob.arrayBuffer());
+  assert.equal(zipBytes[0], 0x50); // 'P'
+  assert.equal(zipBytes[1], 0x4b); // 'K'
+  assert.equal(zipBytes[2], 0x03);
+  assert.equal(zipBytes[3], 0x04);
 });

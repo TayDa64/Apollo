@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS tracks (
   cover_r2_key TEXT,
   cover_palette TEXT NOT NULL DEFAULT 'sage',
   notes TEXT NOT NULL DEFAULT '',
+  parent_track_id TEXT REFERENCES tracks(id) ON DELETE SET NULL,
+  remix_count INTEGER NOT NULL DEFAULT 0,
+  midi_r2_key TEXT,
+  stems_json TEXT NOT NULL DEFAULT '[]',
+  remix_recipe_json TEXT,
+  allow_remix INTEGER NOT NULL DEFAULT 1,
   vote_count INTEGER NOT NULL DEFAULT 1,
   play_count INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('published', 'hidden')),
@@ -43,4 +49,5 @@ CREATE TABLE IF NOT EXISTS track_votes (
 CREATE INDEX IF NOT EXISTS idx_tracks_channel ON tracks(channel_id, vote_count DESC);
 CREATE INDEX IF NOT EXISTS idx_tracks_votes ON tracks(status, vote_count DESC, play_count DESC);
 CREATE INDEX IF NOT EXISTS idx_tracks_created ON tracks(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tracks_parent ON tracks(parent_track_id);
 CREATE INDEX IF NOT EXISTS idx_votes_user ON track_votes(user_id);

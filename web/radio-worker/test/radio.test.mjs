@@ -160,3 +160,79 @@ test("RADIO-API-03: authenticated listener votes toggle cleanly (1 vote per user
   );
   assert.equal(delRes.status, 200);
 });
+
+test("RADIO-API-04: Remix Kit endpoint, stem/MIDI streaming & downloads, and linked community remix attribution", async () => {
+  const env = createMockEnv({ id: "remixer-7", email: "remixer@example.com", displayName: "Nova Remix" });
+  const cookie = { Cookie: "likulabs_session=tok" };
+
+  const mp3Bytes = new Uint8Array(2048);
+  mp3Bytes.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+  const midiBytes = new Uint8Array([
+    0x4d, 0x54, 0x68, 0x64, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x01, 0xe0,
+    0x4d, 0x54, 0x72, 0x6b, 0x00, 0x00, 0x00, 0x04, 0x00, 0xff, 0x2f, 0x00,
+  ]);
+
+  const fd = new FormData();
+  fd.append("title", "Velvet Dorian (Midnight Flip)");
+  fd.append("channelSlug", "neo-soul");
+  fd.append("bpm", "92");
+  fd.append("musicalKey", "G Dorian");
+  fd.append("notes", "Transposed +2st, swung Rhodes + muted strings");
+  fd.append("parentTrackId", "trk_neosoul_fdorian");
+  fd.append("remixRecipe", JSON.stringify({ targetBpm: 92, transposeSemitones: 2 }));
+  fd.append("audio", new File([mp3Bytes], "flip.mp3", { type: "audio/mpeg" }));
+  fd.append("midi", new File([midiBytes], "flip.mid", { type: "audio/midi" }));
+  fd.append("stem_drums", new File([mp3Bytes], "drums.mp3", { type: "audio/mpeg" }));
+  fd.append("stem_keys", new File([mp3Bytes], "keys.mp3", { type: "audio/mpeg" }));
+
+  const createRes = await worker.fetch(
+    new Request("https://radio-api.likulabs.com/v1/tracks", { method: "POST", headers: cookie, body: fd }),
+    env
+  );
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.equal(created.parentTrackId, "trk_neosoul_fdorian");
+  assert.equal(created.hasMidi, true);
+  assert.equal(created.stemCount, 2);
+
+  // Parent kit should list this remix and show remixCount = 1
+  const parentKitRes = await worker.fetch(new Request("https://radio-api.likulabs.com/v1/tracks/trk_neosoul_fdorian/kit"), env);
+  assert.equal(parentKitRes.status, 200);
+  const parentKit = await parentKitRes.json();
+  assert.equal(parentKit.track.remixCount, 1);
+  assert.equal(parentKit.remixes.length, 1);
+  assert.equal(parentKit.remixes[0].id, created.id);
+
+  // Remix kit exposes stems, MIDI, parent link, and remixRecipe
+  const kitRes = await worker.fetch(new Request(`https://radio-api.likulabs.com/v1/tracks/${created.id}/kit`), env);
+  assert.equal(kitRes.status, 200);
+  const kit = await kitRes.json();
+  assert.equal(kit.stems.length, 2);
+  assert.equal(kit.track.parentTrack.id, "trk_neosoul_fdorian");
+  assert.equal(kit.remixRecipe.targetBpm, 92);
+
+  // Stream & download stem + MIDI
+  const stemRes = await worker.fetch(
+    new Request(`https://radio-api.likulabs.com/v1/stems/${created.id}/drums?download=1`),
+    env
+  );
+  assert.equal(stemRes.status, 200);
+  assert.match(stemRes.headers.get("Content-Disposition") || "", /attachment; filename=".*\.mp3"/);
+
+  const midiRes = await worker.fetch(
+    new Request(`https://radio-api.likulabs.com/v1/midi/${created.id}?download=1`),
+    env
+  );
+  assert.equal(midiRes.status, 200);
+  assert.equal(midiRes.headers.get("Content-Type"), "audio/midi");
+  assert.match(midiRes.headers.get("Content-Disposition") || "", /\.mid"/);
+
+  // Delete remix cleans up parent remixCount back to 0
+  const delRes = await worker.fetch(
+    new Request(`https://radio-api.likulabs.com/v1/tracks/${created.id}`, { method: "DELETE", headers: cookie }),
+    env
+  );
+  assert.equal(delRes.status, 200);
+  const afterKit = await (await worker.fetch(new Request("https://radio-api.likulabs.com/v1/tracks/trk_neosoul_fdorian/kit"), env)).json();
+  assert.equal(afterKit.track.remixCount, 0);
+});

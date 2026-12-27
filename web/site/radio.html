@@ -7,7 +7,7 @@
   <meta name="description" content="Stream original Apollo creator tracks across live genre channels, vote songs to #1 on the community charts, and submit your own tracks to Apollo Radio by LikuLabs." />
   <meta name="theme-color" content="#EDF5F2" />
   <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
-  <link rel="stylesheet" href="styles.css?v=20261227d" />
+  <link rel="stylesheet" href="styles.css?v=20261227f" />
 </head>
 <body>
   <header class="site-header">
@@ -112,6 +112,31 @@
             <span>Optional Cover Artwork (PNG / JPG / WebP &middot; max 2 MB)</span>
             <input type="file" name="cover" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" />
           </label>
+          <details class="radio-field-wide radio-kit-upload-details">
+            <summary>+ Attach Optional Remix Kit (Standard MIDI &amp; 4 Stems for Community Remixing)</summary>
+            <div class="radio-submit-grid" style="margin-top:10px;">
+              <label class="radio-field radio-field-wide">
+                <span>Standard MIDI File (.mid &middot; max 1 MB &mdash; unlocks browser Piano Roll &amp; note edits)</span>
+                <input type="file" name="midi" accept="audio/midi,.mid,.midi" />
+              </label>
+              <label class="radio-field radio-field-half">
+                <span>Drums Stem (MP3 / WAV &middot; max 8 MB)</span>
+                <input type="file" name="stem_drums" accept="audio/mpeg,audio/wav,.mp3,.wav" />
+              </label>
+              <label class="radio-field radio-field-half">
+                <span>Bass Stem (MP3 / WAV &middot; max 8 MB)</span>
+                <input type="file" name="stem_bass" accept="audio/mpeg,audio/wav,.mp3,.wav" />
+              </label>
+              <label class="radio-field radio-field-half">
+                <span>Keys &amp; Chords Stem (MP3 / WAV &middot; max 8 MB)</span>
+                <input type="file" name="stem_keys" accept="audio/mpeg,audio/wav,.mp3,.wav" />
+              </label>
+              <label class="radio-field radio-field-half">
+                <span>Melodic / Strings / Lead Stem (MP3 / WAV &middot; max 8 MB)</span>
+                <input type="file" name="stem_melodic" accept="audio/mpeg,audio/wav,.mp3,.wav" />
+              </label>
+            </div>
+          </details>
           <div class="radio-field-wide" style="display:flex; flex-wrap:wrap; align-items:center; gap:12px;">
             <button type="submit" class="btn btn-primary btn-sm">Publish to Apollo Radio</button>
             <span id="radio-submit-status" style="font-size:0.82rem; color:var(--text-secondary);" role="status"></span>
@@ -143,6 +168,121 @@
       <div id="radio-chart-list" class="radio-chart-list" aria-live="polite"></div>
     </div>
   </main>
+
+  <!-- Interactive Stem Focus, Tempo/Key & MIDI Piano-Roll Remix Workbench Modal -->
+  <div id="remix-workbench" class="wb-modal" role="dialog" aria-modal="true" aria-labelledby="wb-title" hidden>
+    <div class="wb-panel">
+      <div class="wb-head">
+        <div class="wb-head-copy">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px;">
+            <span class="pill pill-emerald"><span class="led-dot led-emerald" aria-hidden="true"></span>Interactive Remix Workbench</span>
+            <span id="wb-parent-badge" class="radio-ch-tag" hidden></span>
+          </div>
+          <h2 id="wb-title" class="wb-title">Loading Remix Kit&hellip;</h2>
+          <p id="wb-sub" class="wb-sub"></p>
+        </div>
+        <button type="button" id="wb-close-btn" class="btn btn-ghost btn-sm" aria-label="Close Remix Workbench">Close (Esc)</button>
+      </div>
+
+      <!-- Master Transport, Tempo, Key Transpose, Filter & Space -->
+      <div class="wb-transport-card">
+        <div class="wb-transport-top">
+          <button type="button" id="wb-play-btn" class="btn btn-primary btn-sm">&#9654; Play Remix Mix</button>
+          <div class="wb-clock-wrap">
+            <span id="wb-clock" class="mono">Bar 1 &middot; Beat 1 / 4 Bars</span>
+            <div class="wb-progress-track"><div id="wb-progress" class="wb-progress-fill"></div></div>
+          </div>
+          <button type="button" id="wb-reset-btn" class="btn btn-ghost btn-sm">Reset Mix</button>
+        </div>
+
+        <div class="wb-master-controls">
+          <label class="wb-ctrl-box">
+            <span class="wb-ctrl-head"><span>Tempo</span><strong id="wb-bpm-label" class="mono">84 BPM</strong></span>
+            <input type="range" id="wb-bpm-slider" min="55" max="130" value="84" aria-label="Tempo BPM" />
+          </label>
+
+          <div class="wb-ctrl-box">
+            <span class="wb-ctrl-head"><span>Key &amp; Transpose</span><strong id="wb-key-label" class="mono">F Dorian</strong></span>
+            <div class="wb-tr-row">
+              <button type="button" id="wb-tr-down" class="wb-step-btn" aria-label="Transpose down 1 semitone">&minus;1 st</button>
+              <span id="wb-tr-label" class="mono">0 st</span>
+              <button type="button" id="wb-tr-up" class="wb-step-btn" aria-label="Transpose up 1 semitone">+1 st</button>
+            </div>
+          </div>
+
+          <label class="wb-ctrl-box">
+            <span class="wb-ctrl-head"><span>Master Filter (LPF)</span><strong id="wb-filter-label" class="mono">18.0 kHz</strong></span>
+            <input type="range" id="wb-filter-slider" min="600" max="18000" step="100" value="18000" aria-label="Master low-pass filter" />
+          </label>
+
+          <label class="wb-ctrl-box">
+            <span class="wb-ctrl-head"><span>Studio Space</span><strong id="wb-reverb-label" class="mono">14%</strong></span>
+            <input type="range" id="wb-reverb-slider" min="0" max="65" value="14" aria-label="Studio reverb wet level" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Interactive Stem Focus Lanes (4 Studio Stems with Mute/Solo/Gain/Tone + Audio/MIDI toggle) -->
+      <section class="wb-section" aria-label="Interactive Stem Focus">
+        <div class="wb-sec-head">
+          <span>Interactive Stem Focus &mdash; Live Audio &amp; MIDI Lanes</span>
+          <span>Toggle lanes, hit S to solo, shape gain/tone, or switch to live MIDI Synth</span>
+        </div>
+        <div id="wb-stems-host" class="wb-stems-grid"></div>
+      </section>
+
+      <!-- Interactive MIDI Piano-Roll Note Editor -->
+      <section id="wb-midi-section" class="wb-section" aria-label="Interactive MIDI Piano Roll">
+        <div class="wb-sec-head">
+          <span>Interactive MIDI Note Editor (4-Bar Loop)</span>
+          <div class="wb-midi-tools">
+            <label class="wb-vel-pick">
+              <span>Velocity</span>
+              <select id="wb-midi-vel" aria-label="New note velocity">
+                <option value="72">Soft (72)</option>
+                <option value="96" selected>Medium (96)</option>
+                <option value="118">Accent (118)</option>
+              </select>
+            </label>
+            <button type="button" id="wb-midi-reset" class="btn btn-ghost btn-sm">Restore Notes</button>
+          </div>
+        </div>
+        <div id="wb-midi-tabs" class="wb-midi-tabs" role="tablist"></div>
+        <div class="wb-piano-wrap">
+          <canvas id="wb-piano-canvas" class="wb-piano-canvas" width="760" height="224" aria-label="Interactive MIDI note grid — click notes to remove or empty cells to add"></canvas>
+        </div>
+        <p id="wb-midi-hint" class="wb-midi-hint">
+          Click any note bar to remove it or click an empty step cell to paint &amp; audition a new note. Edited lanes switch automatically to live MIDI Synth and export directly into your downloaded <code>.mid</code> / Remix Kit.
+        </p>
+      </section>
+
+      <!-- Download Kits & Publish Linked Community Remix -->
+      <div class="wb-actions-bar">
+        <button type="button" id="wb-dl-midi" class="btn btn-secondary btn-sm">&#8681; Download Edited .mid</button>
+        <button type="button" id="wb-dl-zip" class="btn btn-secondary btn-sm">&#8681; Download Remix Kit (.zip)</button>
+        <button type="button" id="wb-dl-wav" class="btn btn-secondary btn-sm">&#8681; Bounce Mix (.wav)</button>
+        <button type="button" id="wb-pub-toggle" class="btn btn-primary btn-sm">&#10022; Publish Remix to Charts</button>
+      </div>
+
+      <form id="wb-pub-form" class="wb-pub-form" hidden>
+        <label class="radio-field">
+          <span>Remix Title</span>
+          <input type="text" id="wb-pub-title" required minlength="2" maxlength="100" placeholder="e.g. Velvet Dorian (Late Night Flip)" />
+        </label>
+        <label class="radio-field">
+          <span>Remix Notes</span>
+          <input type="text" id="wb-pub-notes" maxlength="220" placeholder="Describe your tempo, key, stem balance, or note edits..." />
+        </label>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
+          <button type="submit" class="btn btn-primary btn-sm">Bounce &amp; Publish Linked Remix</button>
+          <span id="wb-pub-status" class="mono" style="font-size:0.76rem;color:var(--text-secondary);" role="status"></span>
+        </div>
+      </form>
+
+      <div id="wb-remixes-list" class="wb-remixes-box"></div>
+      <div id="wb-status" class="wb-status-bar mono" role="status" aria-live="polite"></div>
+    </div>
+  </div>
 
   <!-- Persistent Floating Liquid Glass Now Playing Bar -->
   <aside id="radio-mini-player" class="radio-mini-player liku-suite-glass" hidden aria-label="Apollo Radio Now Playing">
@@ -183,6 +323,7 @@
   </footer>
 
   <script src="auth.js?v=20261227d" defer></script>
-  <script src="app.js?v=20261227e" defer></script>
+  <script src="remix.js?v=20261227f" defer></script>
+  <script src="app.js?v=20261227f" defer></script>
 </body>
 </html>
