@@ -27,6 +27,13 @@ CREATE TABLE IF NOT EXISTS live_rooms (
   status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('live', 'ended')),
   active_slide_index INTEGER NOT NULL DEFAULT 0,
   stream_url TEXT,
+  captions_enabled INTEGER NOT NULL DEFAULT 1,
+  active_interaction TEXT NOT NULL DEFAULT 'none' CHECK (active_interaction IN ('none', 'poll', 'question', 'hint', 'drilldown')),
+  pinned_question_id TEXT,
+  poll_results_visible INTEGER NOT NULL DEFAULT 1,
+  active_hint_json TEXT,
+  active_drilldown_json TEXT,
+  announcement TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -38,6 +45,7 @@ CREATE TABLE IF NOT EXISTS room_polls (
   options_json TEXT NOT NULL,
   votes_json TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+  results_visible INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -48,6 +56,10 @@ CREATE TABLE IF NOT EXISTS room_questions (
   body TEXT NOT NULL,
   upvotes INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'pinned', 'answered')),
+  answer_text TEXT,
+  answered_at TEXT,
+  escalated_from_ai INTEGER NOT NULL DEFAULT 0,
+  dismissed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
