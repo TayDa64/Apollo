@@ -1,0 +1,38 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/",
+  "name": "likulabs-auth-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "workers_dev": false,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "auth.likulabs.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "AUTH_ORIGIN": "https://auth.likulabs.com",
+    "DEFAULT_RETURN_URL": "https://www.likulabs.com/",
+    "COOKIE_DOMAIN": ".likulabs.com",
+    "ALLOWED_ORIGINS": "https://www.likulabs.com,https://likulabs.com,https://apollo.likulabs.com,https://showoff.likulabs.com,https://civicbrief.likulabs.com,https://likulabs-hub.pages.dev,https://likulabs-apollo.pages.dev,https://likulabs-showoff.pages.dev,https://likulabs-civicbrief.pages.dev"
+  },
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "likulabs-auth",
+      "database_id": "1a680ed2-58fe-4e85-aba9-d31896be8ffa"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "APOLLO_LICENSES",
+      "id": "bf057c854c194d1897bdf0eb9c9d2713"
+    }
+  ]
+}

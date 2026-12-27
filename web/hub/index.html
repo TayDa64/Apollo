@@ -7,7 +7,7 @@
   <meta name="description" content="LikuLabs builds quiet, local-first creative software — including Apollo (the agentic neural DAW for Windows), Showoff, and CivicBrief." />
   <meta name="theme-color" content="#F3F6FB" />
   <link rel="icon" type="image/svg+xml" href="assets/likulabs-mark.svg" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=20261227b" />
 </head>
 <body>
   <a class="skip-link" href="#main-stage">Skip to application stage</a>
@@ -120,9 +120,9 @@
                     <circle cx="10" cy="6.8" r="3.2" stroke="currentColor" stroke-width="1.6" />
                     <path d="M4.2 16.2C5.2 13.6 7.3 12.2 10 12.2C12.7 12.2 14.8 13.6 15.8 16.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
                   </svg>
-                  <span>Login</span>
+                  <span id="menu-login-label">Login</span>
                 </span>
-                <span class="menu-nav-meta">Account &amp; Billing</span>
+                <span class="menu-nav-meta" id="menu-login-badge">Sign In &middot; SSO</span>
               </button>
 
               <button type="button" data-menu-panel="about" class="menu-nav-btn" role="menuitem">
@@ -180,20 +180,17 @@
               </div>
             </div>
 
-            <!-- Login Panel -->
+            <!-- Login / Unified Account Panel (hydrated by auth.js) -->
             <div id="panel-login" class="menu-panel" hidden>
               <div class="setting-group">
                 <p class="setting-label">LikuLabs Account</p>
                 <p class="menu-copy">
-                  Unified LikuLabs sign-in is on the roadmap. Existing Apollo Pro and Founder members can access licenses and Stripe billing immediately.
+                  Sign in with Google, GitHub, or email to stay connected across Apollo, Showoff, and CivicBrief.
                 </p>
               </div>
               <div class="stack-sm">
-                <a href="https://apollo.likulabs.com/success.html" class="btn btn-primary btn-sm btn-block">
+                <a href="https://apollo.likulabs.com/success.html" class="btn btn-secondary btn-sm btn-block">
                   Apollo License &amp; Billing Portal
-                </a>
-                <a href="mailto:support@likulabs.com?subject=LikuLabs%20Account%20Access" class="btn btn-secondary btn-sm btn-block">
-                  Contact Support
                 </a>
               </div>
             </div>
@@ -311,6 +308,28 @@
     </main>
   </div>
 
-  <script src="app.js" defer></script>
+  <!-- Calm Liquid Glass Interface Lightbox Modal -->
+  <div id="interface-lightbox" class="lightbox-backdrop" hidden role="dialog" aria-modal="true" aria-label="Expanded interface preview">
+    <div class="lightbox-card">
+      <div class="lightbox-head">
+        <div>
+          <p id="lightbox-kicker" class="section-kicker"></p>
+          <h2 id="lightbox-title" class="lightbox-title"></h2>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" id="lightbox-prev" class="btn btn-secondary btn-sm" aria-label="Previous screen">&larr; Prev</button>
+          <button type="button" id="lightbox-next" class="btn btn-secondary btn-sm" aria-label="Next screen">Next &rarr;</button>
+          <button type="button" id="lightbox-close" class="btn btn-primary btn-sm" aria-label="Close preview">Close (Esc)</button>
+        </div>
+      </div>
+      <div class="lightbox-media">
+        <img id="lightbox-img" src="" alt="" />
+      </div>
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+  </div>
+
+  <script src="auth.js?v=20261227b" defer></script>
+  <script src="app.js?v=20261227b" defer></script>
 </body>
 </html>

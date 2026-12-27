@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="LikuLabs Studio Emblem">
+  <title>LikuLabs</title>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="#E6EFFC" />
+  <rect x="13" y="13" width="16" height="16" rx="4.5" fill="#1D4B8F" />
+  <rect x="35" y="13" width="16" height="16" rx="4.5" fill="#145C56" />
+  <rect x="13" y="35" width="16" height="16" rx="4.5" fill="#7A480B" />
+  <rect x="35" y="35" width="16" height="16" rx="4.5" fill="#483686" />
+</svg>

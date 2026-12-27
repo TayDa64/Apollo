@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "likulabs-apollo-radio-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "radio-api.likulabs.com",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "RADIO_DB",
+      "database_name": "likulabs-apollo-charts-db",
+      "database_id": "50bcf799-85de-4ec1-a498-fba710a40762"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "COMMUNITY_AUDIO",
+      "bucket_name": "apollo-community-audio"
+    }
+  ],
+  "services": [
+    {
+      "binding": "AUTH_SERVICE",
+      "service": "likulabs-auth-api"
+    }
+  ]
+}

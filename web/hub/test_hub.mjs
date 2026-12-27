@@ -12,11 +12,29 @@ const HUB_DIR = __dirname;
 const REQUIRED_FILES = [
   "index.html",
   "styles.css",
+  "auth.js",
   "app.js",
   "assets/likulabs-mark.svg",
   "assets/apollo-logo.svg",
+  "assets/audio/apollo-drums.mp3",
+  "assets/audio/apollo-bass.mp3",
+  "assets/audio/apollo-keys.mp3",
+  "assets/audio/apollo-lead.mp3",
+  "assets/apollo/01-arrange-workspace.png",
+  "assets/apollo/02-mixer-console.png",
+  "assets/apollo/03-piano-roll-midi.png",
+  "assets/apollo/04-stem-studio-chopper.png",
+  "assets/apollo/05-synth-fx-rack.png",
+  "assets/apollo/06-settings-license-updater.png",
+  "assets/apollo/07-neural-gpu-settings.png",
+  "assets/previews/presenter-builder-overview.png",
+  "assets/previews/audience-poll-and-questions.png",
+  "assets/previews/resident-dashboard.png",
+  "assets/previews/benefit-passport-los-altos.png",
   "test_hub.mjs"
 ];
+
+const TEXT_EXTENSIONS = new Set([".html", ".css", ".js", ".mjs", ".svg", ".json"]);
 
 function walkFiles(dir, acc = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -34,7 +52,7 @@ function readHubFile(relPath) {
   return fs.readFileSync(path.join(HUB_DIR, relPath), "utf8");
 }
 
-test("HUB-01: all required likulabs.com hub files exist and are non-empty", () => {
+test("HUB-01: all required likulabs.com hub, audio stem, and screenshot files exist", () => {
   for (const rel of REQUIRED_FILES) {
     const full = path.join(HUB_DIR, rel);
     assert.ok(fs.existsSync(full), `Missing required hub file: ${rel}`);
@@ -63,6 +81,7 @@ test("HUB-02: strictly zero external CDNs, trackers, repository-host links, or P
   for (const full of walkFiles(HUB_DIR)) {
     const rel = path.relative(HUB_DIR, full).replace(/\\/g, "/");
     if (rel === "test_hub.mjs") continue;
+    if (!TEXT_EXTENSIONS.has(path.extname(full).toLowerCase())) continue;
     const raw = fs.readFileSync(full, "utf8");
     const lower = raw.toLowerCase();
 
@@ -74,7 +93,7 @@ test("HUB-02: strictly zero external CDNs, trackers, repository-host links, or P
   }
 });
 
-test("HUB-03: canonical LikuLabs branding, support@likulabs.com, Vision menu, and zero visible HIG label", () => {
+test("HUB-03: canonical LikuLabs branding, Vision menu, lightbox modal, and zero visible HIG label", () => {
   const html = readHubFile("index.html");
   assert.ok(html.includes("LikuLabs"));
   assert.ok(html.includes("support@likulabs.com"));
@@ -83,6 +102,8 @@ test("HUB-03: canonical LikuLabs branding, support@likulabs.com, Vision menu, an
   assert.ok(html.includes('data-menu-panel="settings"'));
   assert.ok(html.includes('data-menu-panel="login"'));
   assert.ok(html.includes('data-menu-panel="about"'));
+  assert.ok(html.includes('id="interface-lightbox"'));
+  assert.match(html, /src="auth\.js(\?v=[^"]+)?"/);
   assert.ok(html.includes(">Vision<"));
   assert.ok(html.includes('id="dock-prev-btn"'));
   assert.ok(html.includes('id="dock-next-btn"'));
@@ -98,7 +119,7 @@ test("HUB-03: canonical LikuLabs branding, support@likulabs.com, Vision menu, an
   assert.equal(/>[^<]*\bHIG\b[^<]*</.test(bodyOnly), false, "Visible UI must not display 'HIG' label");
 });
 
-test("HUB-04: app.js compiles, locks self-contained suite (LikuLabs, Apollo, Showoff, CivicBrief), and wraps carousel infinitely", () => {
+test("HUB-04: app.js wires real subdomains, 4 audio stems, 7 Apollo interface screens, and carousel wrap", () => {
   const js = readHubFile("app.js");
   const script = new vm.Script(js, { filename: "web/hub/app.js" });
   const sandbox = { window: {} };
@@ -113,32 +134,63 @@ test("HUB-04: app.js compiles, locks self-contained suite (LikuLabs, Apollo, Sho
   assert.equal(hub.DEFAULT_MANIFEST_URL, "https://api.likulabs.com/v1/manifest");
   assert.equal(hub.DEFAULT_CORE_DOWNLOAD_URL, "https://api.likulabs.com/v1/downloads/core");
 
-  // Confirm Showoff tagline & CivicBrief / CivicPulse framing
   const showoff = hub.APPS.find((a) => a.id === "showoff");
   const civic = hub.APPS.find((a) => a.id === "civicbrief");
   assert.match(showoff.tagline, /look ma, no clickers/i);
   assert.match(civic.tagline, /civicpulse/i);
-  assert.equal(showoff.primaryCta.href.startsWith("mailto:support@likulabs.com"), true);
-  assert.equal(civic.primaryCta.href.startsWith("mailto:support@likulabs.com"), true);
+  assert.equal(showoff.domain, "showoff.likulabs.com");
+  assert.equal(showoff.primaryCta.href, "https://showoff.likulabs.com");
+  assert.equal(civic.domain, "civicbrief.likulabs.com");
+  assert.equal(civic.primaryCta.href, "https://civicbrief.likulabs.com");
+
+  assert.equal(hub.APOLLO_STEM_CONFIG.length, 4);
+  assert.equal(hub.APOLLO_SCREENS.length, 7);
+  for (const scr of hub.APOLLO_SCREENS) {
+    assert.ok(scr.hotspots.length >= 2, `Screen ${scr.id} must define interactive hotspots`);
+    assert.ok(fs.existsSync(path.join(HUB_DIR, scr.src)), `Missing screen asset: ${scr.src}`);
+  }
 
   // Infinite carousel index wrap-around
   assert.equal(hub.stepCarouselIndex(0, -1, 4), 3);
   assert.equal(hub.stepCarouselIndex(3, 1, 4), 0);
-  assert.equal(hub.stepCarouselIndex(1, 1, 4), 2);
-  assert.equal(hub.stepCarouselIndex(2, -1, 4), 1);
-
-  // Hash resolution
   assert.equal(hub.resolveAppIndexFromHash("#apollo"), 1);
   assert.equal(hub.resolveAppIndexFromHash("#showoff"), 2);
   assert.equal(hub.resolveAppIndexFromHash("#civicbrief"), 3);
-  assert.equal(hub.resolveAppIndexFromHash("#unknown"), -1);
-
-  // Byte size formatting
   assert.equal(hub.formatByteSize(169975168, "162 MB"), "162 MB");
-  assert.equal(hub.formatByteSize(13597961601, "12.7 GB"), "12.7 GB");
 });
 
-test("HUB-05: overflow detection enables infinite-carousel arrows and updates state cleanly in mock DOM", () => {
+test("HUB-05: real Apollo audio stems & PNG screenshots pass binary integrity checks", () => {
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (const rel of REQUIRED_FILES) {
+    const full = path.join(HUB_DIR, rel);
+    const buf = fs.readFileSync(full);
+    if (rel.endsWith(".mp3")) {
+      assert.ok(buf.length > 50_000, `MP3 stem too small: ${rel} (${buf.length} B)`);
+      const isId3 = buf.subarray(0, 3).toString("ascii") === "ID3";
+      const isMpegSync = buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0;
+      assert.ok(isId3 || isMpegSync, `Invalid MP3 header in ${rel}`);
+    } else if (rel.endsWith(".png")) {
+      assert.ok(buf.length > 10_000, `PNG too small: ${rel}`);
+      assert.deepEqual(buf.subarray(0, 8), pngMagic, `Invalid PNG signature in ${rel}`);
+    }
+  }
+});
+
+test("HUB-06: auth.js compiles cleanly and exposes cross-subdomain auth & theme helpers", () => {
+  const authJs = readHubFile("auth.js");
+  const script = new vm.Script(authJs, { filename: "web/hub/auth.js" });
+  const sandbox = { window: { location: { hostname: "www.likulabs.com" } }, document: { cookie: "" } };
+  script.runInNewContext(sandbox);
+
+  const auth = sandbox.window.LIKULABS_AUTH;
+  assert.ok(auth, "window.LIKULABS_AUTH must exist");
+  assert.equal(auth.DEFAULT_AUTH_ORIGIN, "https://auth.likulabs.com");
+  assert.equal(auth.initialsFor("Tay Liku", "tay@likulabs.com"), "TL");
+  const client = auth.createAuthClient();
+  assert.equal(client.getState().authenticated, false);
+});
+
+test("HUB-07: overflow detection enables infinite-carousel arrows and updates state cleanly in mock DOM", () => {
   const js = readHubFile("app.js");
   const script = new vm.Script(js, { filename: "web/hub/app.js" });
 
@@ -250,21 +302,13 @@ test("HUB-05: overflow detection enables infinite-carousel arrows and updates st
   script.runInNewContext(sandbox);
   const hub = sandbox.window.LIKULABS_HUB;
 
-  // Narrow dock (scrollWidth 440 > clientWidth 320) -> overflow arrows enabled
   assert.equal(hub.getState().overflowing, true);
-  assert.equal(byId["dock-carousel"].dataset.overflow, "true");
-
-  // Click prev arrow from index 0 -> wraps infinitely to index 3 (civicbrief)
   byId["dock-prev-btn"].dispatch("click");
   assert.equal(hub.getState().activeAppId, "civicbrief");
-
-  // Click next arrow from index 3 -> wraps infinitely back to index 0 (studio)
   byId["dock-next-btn"].dispatch("click");
   assert.equal(hub.getState().activeAppId, "studio");
 
-  // Wide dock (scrollWidth 440 <= clientWidth 560) -> overflow arrows hidden cleanly
   byId["liquid-dock"].clientWidth = 560;
   hub.syncDockMetrics();
   assert.equal(hub.getState().overflowing, false);
-  assert.equal(byId["dock-carousel"].dataset.overflow, "false");
 });

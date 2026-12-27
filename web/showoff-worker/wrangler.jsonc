@@ -1,0 +1,46 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "likulabs-showoff-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "showoff-api.likulabs.com",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "SHOWOFF_DB",
+      "database_name": "likulabs-showoff-db",
+      "database_id": "56e7cae4-9e91-4efc-ab98-8a20b2329156"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SHOWOFF_ROOM",
+        "class_name": "ShowoffRoomDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ShowoffRoomDO"]
+    }
+  ],
+  "services": [
+    {
+      "binding": "AUTH_SERVICE",
+      "service": "likulabs-auth-api"
+    }
+  ]
+}

@@ -878,6 +878,642 @@
     fetchCheckoutResult(1);
   }
 
+  function initUnifiedThemeAndAccount() {
+    if (
+      typeof document === "undefined" ||
+      typeof document.getElementById !== "function" ||
+      typeof document.createElement !== "function"
+    ) {
+      return;
+    }
+
+    const STORAGE_KEY_THEME = "likulabs_hub_theme_v1";
+    const rootEl = document.documentElement;
+    const authApi = window.LIKULABS_AUTH || null;
+    const shared = authApi && typeof authApi.readSharedTheme === "function" ? authApi.readSharedTheme() : null;
+    let themePref = (shared && shared.themePref) || "pastel";
+    let visionMode = (shared && shared.visionMode) || "standard";
+    try {
+      const saved = window.localStorage && window.localStorage.getItem(STORAGE_KEY_THEME);
+      if (!shared && saved) {
+        if (saved === "light" || saved === "dark" || saved === "pastel" || saved === "system") {
+          themePref = saved;
+        }
+      }
+    } catch (_) {
+      /* ignore storage errors */
+    }
+
+    function resolveThemeMode() {
+      if (themePref === "system") {
+        const darkQuery =
+          typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        return darkQuery ? "dark" : "light";
+      }
+      return themePref;
+    }
+
+    function applyTheme() {
+      const resolved = resolveThemeMode();
+      if (rootEl && rootEl.dataset) {
+        rootEl.dataset.resolvedTheme = resolved;
+        rootEl.dataset.vision = visionMode;
+      }
+      const metaTheme = typeof document.querySelector === "function"
+        ? document.querySelector('meta[name="theme-color"]')
+        : null;
+      if (metaTheme) {
+        metaTheme.setAttribute(
+          "content",
+          resolved === "dark" ? "#0E1515" : resolved === "light" ? "#F6F9F8" : "#EEF5F2"
+        );
+      }
+      try {
+        if (window.localStorage) window.localStorage.setItem(STORAGE_KEY_THEME, themePref);
+      } catch (_) {
+        /* ignore */
+      }
+      if (authApi && typeof authApi.writeSharedTheme === "function") {
+        authApi.writeSharedTheme({ themePref: themePref, visionMode: visionMode });
+      }
+    }
+
+    applyTheme();
+    if (typeof window.matchMedia === "function") {
+      try {
+        const mq = window.matchMedia("(prefers-color-scheme: dark)");
+        if (mq && typeof mq.addEventListener === "function") {
+          mq.addEventListener("change", function () {
+            if (themePref === "system") applyTheme();
+          });
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+
+    const auth = authApi ? authApi.createAuthClient() : null;
+    window.LIKULABS_ACTIVE_AUTH = auth;
+
+    /* Mount unified LikuLabs Liquid Glass Suite Bar at top of every Apollo page */
+    const body = document.body;
+    if (body && typeof body.insertBefore === "function" && !document.getElementById("liku-suite-bar")) {
+      const bar = document.createElement("div");
+      bar.id = "liku-suite-bar";
+      bar.className = "liku-suite-bar";
+      bar.innerHTML =
+        '<div class="liku-suite-inner">' +
+        '<div class="liku-suite-brand-wrap">' +
+        '<button type="button" id="liku-suite-menu-btn" class="liku-suite-brand-btn liku-suite-glass" aria-expanded="false" aria-controls="liku-suite-popover">' +
+        '<span class="liku-suite-mark" aria-hidden="true">' +
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none">' +
+        '<rect x="3" y="3" width="7.5" height="7.5" rx="2.2" fill="currentColor"/>' +
+        '<rect x="13.5" y="3" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.65"/>' +
+        '<rect x="3" y="13.5" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.65"/>' +
+        '<rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.4"/>' +
+        "</svg></span>" +
+        '<span class="liku-suite-brand-copy">' +
+        '<span class="liku-suite-brand-title">LikuLabs</span>' +
+        '<span class="liku-suite-brand-sub" id="liku-suite-sub">Apollo &middot; Calm Sage</span>' +
+        "</span>" +
+        '<span aria-hidden="true" style="font-size:0.72rem;opacity:0.7;">&#9662;</span>' +
+        "</button>" +
+        '<div id="liku-suite-popover" class="liku-suite-popover" hidden role="dialog" aria-label="LikuLabs Suite Settings and Account">' +
+        '<div class="liku-suite-tabs" role="tablist">' +
+        '<button type="button" class="liku-suite-tab is-active" data-suite-tab="settings">Settings</button>' +
+        '<button type="button" class="liku-suite-tab" data-suite-tab="account" id="liku-suite-acct-tab">Login</button>' +
+        '<button type="button" class="liku-suite-tab" data-suite-tab="about">About Us</button>' +
+        "</div>" +
+        '<div data-suite-panel="settings" class="menu-panel">' +
+        '<div class="liku-setting-block">' +
+        '<div class="liku-setting-head"><span>Appearance</span><span class="liku-setting-hint" id="liku-theme-hint">Synced across *.likulabs.com</span></div>' +
+        '<div class="liku-seg-4" role="group" aria-label="Appearance mode">' +
+        '<button type="button" class="liku-seg-btn" data-set-theme="pastel">Pastel</button>' +
+        '<button type="button" class="liku-seg-btn" data-set-theme="light">Light</button>' +
+        '<button type="button" class="liku-seg-btn" data-set-theme="dark">Dark</button>' +
+        '<button type="button" class="liku-seg-btn" data-set-theme="system">System</button>' +
+        "</div></div>" +
+        '<div class="liku-setting-block">' +
+        '<div class="liku-setting-head"><span>Vision</span><span class="liku-setting-hint">Colorblind-safe palettes</span></div>' +
+        '<div class="liku-seg-2" role="group" aria-label="Vision accessibility preset">' +
+        '<button type="button" class="liku-seg-btn" data-set-vision="standard">Standard</button>' +
+        '<button type="button" class="liku-seg-btn" data-set-vision="deutan">Deutan / Protan</button>' +
+        '<button type="button" class="liku-seg-btn" data-set-vision="tritan">Tritan</button>' +
+        '<button type="button" class="liku-seg-btn" data-set-vision="contrast">High Contrast</button>' +
+        "</div></div>" +
+        "</div>" +
+        '<div data-suite-panel="account" class="menu-panel liku-auth-popover" style="position:static;width:auto;padding:0;border:0;box-shadow:none;background:transparent;" hidden>' +
+        '<div id="liku-suite-auth-mount"></div>' +
+        "</div>" +
+        '<div data-suite-panel="about" class="menu-panel" hidden>' +
+        '<p class="setting-label" style="margin:0;">LikuLabs Independent Software</p>' +
+        '<p class="menu-copy" style="margin:0;font-size:0.78rem;color:var(--text-secondary);">Focused creative and civic tools built around calm spatial layout, shared Liquid Glass navigation, and unified serverless accounts across likulabs.com.</p>' +
+        '<a href="https://www.likulabs.com/" class="btn btn-secondary btn-sm btn-block">Visit LikuLabs Hub &rarr;</a>' +
+        "</div>" +
+        "</div>" +
+        "</div>" +
+        '<nav class="liku-suite-switcher liku-suite-glass" aria-label="LikuLabs Applications">' +
+        '<a class="liku-suite-pill" href="https://www.likulabs.com/">LikuLabs</a>' +
+        '<a class="liku-suite-pill is-active" href="index.html" aria-current="page">Apollo</a>' +
+        '<a class="liku-suite-pill" href="https://showoff.likulabs.com/">Showoff</a>' +
+        '<a class="liku-suite-pill" href="https://civicbrief.likulabs.com/">CivicBrief</a>' +
+        "</nav>" +
+        "</div>";
+
+      body.insertBefore(bar, body.firstChild);
+
+      const menuBtn = document.getElementById("liku-suite-menu-btn");
+      const suitePop = document.getElementById("liku-suite-popover");
+      const suiteAuthMount = document.getElementById("liku-suite-auth-mount");
+      const suiteAcctTab = document.getElementById("liku-suite-acct-tab");
+
+      function syncThemeButtons() {
+        bar.querySelectorAll("[data-set-theme]").forEach(function (b) {
+          b.classList.toggle("is-active", b.dataset.setTheme === themePref);
+        });
+        bar.querySelectorAll("[data-set-vision]").forEach(function (b) {
+          b.classList.toggle("is-active", b.dataset.setVision === visionMode);
+        });
+      }
+      syncThemeButtons();
+
+      bar.querySelectorAll("[data-suite-tab]").forEach(function (tabBtn) {
+        tabBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          const target = tabBtn.dataset.suiteTab;
+          bar.querySelectorAll("[data-suite-tab]").forEach(function (b) {
+            b.classList.toggle("is-active", b.dataset.suiteTab === target);
+          });
+          bar.querySelectorAll("[data-suite-panel]").forEach(function (p) {
+            p.hidden = p.dataset.suitePanel !== target;
+          });
+        });
+      });
+
+      bar.querySelectorAll("[data-set-theme]").forEach(function (b) {
+        b.addEventListener("click", function (e) {
+          e.stopPropagation();
+          themePref = b.dataset.setTheme || "pastel";
+          applyTheme();
+          syncThemeButtons();
+        });
+      });
+
+      bar.querySelectorAll("[data-set-vision]").forEach(function (b) {
+        b.addEventListener("click", function (e) {
+          e.stopPropagation();
+          visionMode = b.dataset.setVision || "standard";
+          applyTheme();
+          syncThemeButtons();
+        });
+      });
+
+      if (menuBtn && suitePop) {
+        menuBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          const next = suitePop.hidden;
+          suitePop.hidden = !next;
+          menuBtn.setAttribute("aria-expanded", String(next));
+        });
+        document.addEventListener("click", function (e) {
+          const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+          const inside =
+            suitePop.contains(e.target) ||
+            menuBtn.contains(e.target) ||
+            path.includes(suitePop) ||
+            path.includes(menuBtn);
+          if (!suitePop.hidden && !inside) {
+            suitePop.hidden = true;
+            menuBtn.setAttribute("aria-expanded", "false");
+          }
+        });
+        document.addEventListener("keydown", function (e) {
+          if (e.key === "Escape" && !suitePop.hidden) {
+            suitePop.hidden = true;
+            menuBtn.setAttribute("aria-expanded", "false");
+          }
+        });
+      }
+
+      if (auth && suiteAuthMount) {
+        auth.mountPanel(suiteAuthMount, { labelEl: suiteAcctTab });
+      }
+    }
+
+    /* Also wire the inline Apollo nav Sign In popover on index.html */
+    const btn = document.getElementById("apollo-account-btn");
+    const pop = document.getElementById("apollo-account-popover");
+    const panel = document.getElementById("apollo-account-panel");
+    const labelEl = document.getElementById("apollo-account-label");
+    if (auth && btn && pop && panel) {
+      auth.mountPanel(panel, { labelEl });
+      auth.subscribe(function (st) {
+        if (labelEl) {
+          labelEl.textContent = st.authenticated && st.user
+            ? (st.user.displayName || st.user.email).split(" ")[0]
+            : "Sign In";
+        }
+      });
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        const next = pop.hidden;
+        pop.hidden = !next;
+        btn.setAttribute("aria-expanded", String(next));
+      });
+      document.addEventListener("click", function (e) {
+        const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+        const inside =
+          pop.contains(e.target) ||
+          btn.contains(e.target) ||
+          path.includes(pop) ||
+          path.includes(btn);
+        if (!pop.hidden && !inside) {
+          pop.hidden = true;
+          btn.setAttribute("aria-expanded", "false");
+        }
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && !pop.hidden) {
+          pop.hidden = true;
+          btn.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+
+    if (auth) {
+      auth.refreshSession();
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Apollo Radio & Community Charts (Apple Music + SiriusXM Inspired)
+     ------------------------------------------------------------------------ */
+  function initApolloRadio() {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+    const dialEl = document.getElementById("radio-channels-dial");
+    const listEl = document.getElementById("radio-chart-list");
+    if (!dialEl || !listEl) return;
+
+    const RADIO_API =
+      (window.APOLLO_CONFIG && window.APOLLO_CONFIG.radioApiBaseUrl) ||
+      "https://radio-api.likulabs.com";
+    let activeTab = "trending";
+    let activeChannel = "";
+    let channels = [];
+    let tracks = [];
+    let currentTrackIndex = -1;
+    let currentTrack = null;
+
+    const audio = typeof Audio === "function" ? new Audio() : null;
+    if (audio) audio.preload = "metadata";
+
+    const miniEl = document.getElementById("radio-mini-player");
+    const miniArt = document.getElementById("radio-mini-art");
+    const miniTitle = document.getElementById("radio-mini-title");
+    const miniSub = document.getElementById("radio-mini-sub");
+    const miniPlayBtn = document.getElementById("radio-mini-play");
+    const miniPrevBtn = document.getElementById("radio-mini-prev");
+    const miniNextBtn = document.getElementById("radio-mini-next");
+    const miniSeek = document.getElementById("radio-mini-seek");
+    const miniTime = document.getElementById("radio-mini-time");
+    const miniClose = document.getElementById("radio-mini-close");
+    const metaEl = document.getElementById("radio-chart-meta");
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return m + ":" + (r < 10 ? "0" : "") + r;
+    }
+
+    function updateMiniPlayer() {
+      if (!miniEl || !currentTrack) return;
+      miniEl.hidden = false;
+      if (miniArt) miniArt.className = "radio-mini-art art-" + (currentTrack.coverPalette || "sage");
+      if (miniTitle) miniTitle.textContent = currentTrack.title;
+      if (miniSub) {
+        miniSub.textContent =
+          currentTrack.creatorName +
+          " \u00B7 Ch. " +
+          currentTrack.channelNumber +
+          " " +
+          currentTrack.channelName;
+      }
+      if (miniPlayBtn) {
+        miniPlayBtn.textContent = audio && !audio.paused ? "\u23F8" : "\u25B6";
+      }
+    }
+
+    function playTrackByIndex(idx) {
+      if (!tracks.length) return;
+      const safeIdx = ((idx % tracks.length) + tracks.length) % tracks.length;
+      const trk = tracks[safeIdx];
+      currentTrackIndex = safeIdx;
+      currentTrack = trk;
+      if (audio) {
+        if (audio.src !== trk.streamUrl) {
+          audio.src = trk.streamUrl;
+        }
+        audio.play().catch(function () { /* autoplay policy */ });
+      }
+      updateMiniPlayer();
+      renderChart();
+    }
+
+    if (audio) {
+      audio.addEventListener("play", function () { updateMiniPlayer(); renderChart(); });
+      audio.addEventListener("pause", function () { updateMiniPlayer(); renderChart(); });
+      audio.addEventListener("ended", function () { playTrackByIndex(currentTrackIndex + 1); });
+      audio.addEventListener("timeupdate", function () {
+        if (miniSeek && audio.duration) {
+          miniSeek.value = String(Math.round((audio.currentTime / audio.duration) * 100));
+        }
+        if (miniTime) {
+          miniTime.textContent = fmtTime(audio.currentTime) + " / " + fmtTime(audio.duration || (currentTrack && currentTrack.durationSec) || 45);
+        }
+      });
+    }
+
+    if (miniPlayBtn) {
+      miniPlayBtn.addEventListener("click", function () {
+        if (!audio || !currentTrack) return;
+        if (audio.paused) audio.play().catch(function () {});
+        else audio.pause();
+      });
+    }
+    if (miniPrevBtn) miniPrevBtn.addEventListener("click", function () { playTrackByIndex(currentTrackIndex - 1); });
+    if (miniNextBtn) miniNextBtn.addEventListener("click", function () { playTrackByIndex(currentTrackIndex + 1); });
+    if (miniSeek && audio) {
+      miniSeek.addEventListener("input", function () {
+        if (audio.duration) audio.currentTime = (Number(miniSeek.value) / 100) * audio.duration;
+      });
+    }
+    if (miniClose) {
+      miniClose.addEventListener("click", function () {
+        if (audio) audio.pause();
+        if (miniEl) miniEl.hidden = true;
+      });
+    }
+
+    function renderDial() {
+      const allBtn =
+        '<button type="button" class="radio-channel-card' +
+        (!activeChannel ? " is-active" : "") +
+        '" data-radio-ch="">' +
+        '<span class="radio-ch-num">ALL CHANNELS</span>' +
+        '<span class="radio-ch-name">Global Top Chart</span>' +
+        '<span class="radio-ch-sub">All community genres</span>' +
+        "</button>";
+      dialEl.innerHTML =
+        allBtn +
+        channels
+          .map(function (c) {
+            return (
+              '<button type="button" class="radio-channel-card' +
+              (activeChannel === c.slug ? " is-active" : "") +
+              '" data-radio-ch="' +
+              esc(c.slug) +
+              '">' +
+              '<span class="radio-ch-num">CH. ' +
+              esc(c.channel_number) +
+              " &middot; " +
+              esc(c.track_count) +
+              " tracks</span>" +
+              '<span class="radio-ch-name">' +
+              esc(c.name) +
+              "</span>" +
+              '<span class="radio-ch-sub">' +
+              esc(c.tagline) +
+              "</span>" +
+              "</button>"
+            );
+          })
+          .join("");
+
+      dialEl.querySelectorAll("[data-radio-ch]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeChannel = btn.dataset.radioCh || "";
+          renderDial();
+          loadChart();
+        });
+      });
+    }
+
+    function renderChart() {
+      if (!tracks.length) {
+        listEl.innerHTML = '<div class="radio-track-pod"><span class="radio-rank">&mdash;</span><div></div><div class="radio-track-info"><div class="radio-track-title">No tracks in this channel yet</div><div class="radio-track-meta">Submit the first track above!</div></div><div></div></div>';
+        return;
+      }
+      listEl.innerHTML = tracks
+        .map(function (t, idx) {
+          const isCurrent = currentTrack && currentTrack.id === t.id;
+          const isPlaying = isCurrent && audio && !audio.paused;
+          return (
+            '<article class="radio-track-pod' +
+            (idx < 3 ? " is-top3" : "") +
+            (isCurrent ? " is-playing" : "") +
+            '">' +
+            '<div class="radio-rank">' +
+            esc(t.rank) +
+            "</div>" +
+            '<button type="button" class="radio-art-btn art-' +
+            esc(t.coverPalette || "sage") +
+            '" data-play-idx="' +
+            idx +
+            '" aria-label="' +
+            (isPlaying ? "Pause " : "Play ") +
+            esc(t.title) +
+            '">' +
+            (isPlaying ? "\u23F8" : "\u25B6") +
+            "</button>" +
+            '<div class="radio-track-info">' +
+            '<div class="radio-track-title">' +
+            esc(t.title) +
+            "</div>" +
+            '<div class="radio-track-meta">' +
+            "<span>" +
+            esc(t.creatorName) +
+            "</span>" +
+            '<span class="radio-ch-tag">Ch. ' +
+            esc(t.channelNumber) +
+            " &middot; " +
+            esc(t.channelName) +
+            "</span>" +
+            '<span class="mono" style="font-size:0.72rem;">' +
+            esc(t.bpm) +
+            " BPM &middot; " +
+            esc(t.musicalKey) +
+            "</span>" +
+            "</div>" +
+            "</div>" +
+            '<button type="button" class="radio-vote-pill' +
+            (t.userVoted ? " is-voted" : "") +
+            '" data-vote-track="' +
+            esc(t.id) +
+            '" aria-pressed="' +
+            String(Boolean(t.userVoted)) +
+            '">' +
+            '<span aria-hidden="true">&#9650;</span>' +
+            "<span>" +
+            esc(t.voteCount) +
+            "</span>" +
+            "</button>" +
+            "</article>"
+          );
+        })
+        .join("");
+
+      listEl.querySelectorAll("[data-play-idx]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const idx = Number(btn.dataset.playIdx);
+          if (currentTrack && tracks[idx] && currentTrack.id === tracks[idx].id && audio) {
+            if (audio.paused) audio.play().catch(function () {});
+            else audio.pause();
+          } else {
+            playTrackByIndex(idx);
+          }
+        });
+      });
+
+      listEl.querySelectorAll("[data-vote-track]").forEach(function (btn) {
+        btn.addEventListener("click", async function () {
+          const trackId = btn.dataset.voteTrack;
+          try {
+            const resp = await fetch(RADIO_API + "/v1/tracks/" + encodeURIComponent(trackId) + "/vote", {
+              method: "POST",
+              credentials: "include",
+            });
+            if (resp.status === 401) {
+              const acctBtn = document.getElementById("apollo-account-btn");
+              if (acctBtn) acctBtn.click();
+              return;
+            }
+            if (resp.ok) {
+              loadChart();
+            }
+          } catch (_) {
+            /* ignore network error */
+          }
+        });
+      });
+    }
+
+    async function loadChannels() {
+      try {
+        const res = await fetch(RADIO_API + "/v1/channels", { credentials: "include" });
+        if (!res.ok) return;
+        const data = await res.json();
+        channels = data.channels || [];
+        renderDial();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+
+    async function loadChart() {
+      try {
+        const qs = "?tab=" + encodeURIComponent(activeTab) + (activeChannel ? "&channel=" + encodeURIComponent(activeChannel) : "");
+        const res = await fetch(RADIO_API + "/v1/charts" + qs, { credentials: "include" });
+        if (!res.ok) throw new Error("Chart HTTP " + res.status);
+        const data = await res.json();
+        tracks = data.tracks || [];
+        if (metaEl) {
+          metaEl.textContent = "Live D1 \u00B7 " + tracks.length + " track" + (tracks.length === 1 ? "" : "s") + " ranked";
+        }
+        renderChart();
+      } catch (_) {
+        if (metaEl) metaEl.textContent = "Radio stream reconnecting...";
+      }
+    }
+
+    document.querySelectorAll("[data-radio-tab]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        activeTab = btn.dataset.radioTab || "trending";
+        document.querySelectorAll("[data-radio-tab]").forEach(function (b) {
+          const act = b.dataset.radioTab === activeTab;
+          b.classList.toggle("is-active", act);
+          b.setAttribute("aria-selected", String(act));
+        });
+        loadChart();
+      });
+    });
+
+    const tuneBtn = document.getElementById("radio-tune-btn");
+    if (tuneBtn) {
+      tuneBtn.addEventListener("click", function () {
+        if (tracks.length) playTrackByIndex(0);
+      });
+    }
+
+    const submitToggle = document.getElementById("radio-toggle-submit-btn");
+    const submitDrawer = document.getElementById("radio-submit-drawer");
+    const submitClose = document.getElementById("radio-close-submit-btn");
+    const submitForm = document.getElementById("radio-submit-form");
+    const submitStatus = document.getElementById("radio-submit-status");
+
+    if (submitToggle && submitDrawer) {
+      submitToggle.addEventListener("click", function () {
+        const next = submitDrawer.hidden;
+        submitDrawer.hidden = !next;
+        submitToggle.setAttribute("aria-expanded", String(next));
+      });
+    }
+    if (submitClose && submitDrawer) {
+      submitClose.addEventListener("click", function () {
+        submitDrawer.hidden = true;
+        if (submitToggle) submitToggle.setAttribute("aria-expanded", "false");
+      });
+    }
+    if (submitForm) {
+      submitForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        if (submitStatus) submitStatus.textContent = "Uploading audio to Apollo R2...";
+        try {
+          const fd = new FormData(submitForm);
+          const res = await fetch(RADIO_API + "/v1/tracks", {
+            method: "POST",
+            credentials: "include",
+            body: fd,
+          });
+          const data = await res.json().catch(function () { return {}; });
+          if (res.status === 401) {
+            if (submitStatus) submitStatus.textContent = "Sign in with your LikuLabs Account first to publish tracks.";
+            const acctBtn = document.getElementById("apollo-account-btn");
+            if (acctBtn) acctBtn.click();
+            return;
+          }
+          if (!res.ok) {
+            if (submitStatus) submitStatus.textContent = data.error || "Upload failed.";
+            return;
+          }
+          submitForm.reset();
+          if (submitStatus) submitStatus.textContent = "Published \"" + data.title + "\" to Apollo Radio! Switching to Rising chart...";
+          activeTab = "rising";
+          document.querySelectorAll("[data-radio-tab]").forEach(function (b) {
+            const act = b.dataset.radioTab === "rising";
+            b.classList.toggle("is-active", act);
+            b.setAttribute("aria-selected", String(act));
+          });
+          await loadChannels();
+          await loadChart();
+        } catch (_) {
+          if (submitStatus) submitStatus.textContent = "Could not reach Apollo Radio API.";
+        }
+      });
+    }
+
+    loadChannels();
+    loadChart();
+  }
+
   /* ------------------------------------------------------------------------
      Boot
      ------------------------------------------------------------------------ */
@@ -890,6 +1526,8 @@
     initCopyButtons();
     initSupportPortalForm();
     initSuccessPortal();
+    initUnifiedThemeAndAccount();
+    initApolloRadio();
   }
 
   if (typeof document !== "undefined") {

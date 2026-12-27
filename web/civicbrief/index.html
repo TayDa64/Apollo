@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CivicBrief (CivicPulse) — Calm Civic Clarity | LikuLabs</title>
+  <meta name="description" content="CivicBrief by LikuLabs — minimalist, D1-backed civic briefs, budgets, hearings, browser-local anonymous benefit screening, and personal civic notes scaling from California across the United States." />
+  <meta name="theme-color" content="#F6F5FB" />
+  <link rel="icon" type="image/svg+xml" href="assets/likulabs-mark.svg" />
+  <link rel="stylesheet" href="styles.css?v=20261227b" />
+  <style>
+    .civic-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-radius: 20px;
+      background: var(--surface-card);
+      border: 1px solid var(--hairline);
+    }
+    .civic-crumb {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      color: var(--ink-muted);
+    }
+    .civic-crumb button {
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      font: inherit;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 8px;
+    }
+    .civic-crumb button:hover,
+    .civic-crumb button.is-current {
+      background: var(--app-tint);
+      color: var(--app-ink);
+      font-weight: 600;
+    }
+    .workspace-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px;
+      border-radius: 18px;
+      background: var(--surface-recessed);
+      border: 1px solid var(--hairline);
+    }
+    .workspace-tab {
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      padding: 8px 14px;
+      border-radius: 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 160ms ease, color 160ms ease;
+    }
+    .workspace-tab.is-active {
+      background: var(--surface-card);
+      color: var(--app-ink);
+      box-shadow: 0 2px 8px rgba(27, 36, 50, 0.08);
+    }
+    .screener-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 560px) {
+      .screener-grid { grid-template-columns: 1fr; }
+    }
+    .passport-card {
+      padding: 16px;
+      border-radius: 16px;
+      background: var(--surface-recessed);
+      border: 1px solid var(--hairline-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .program-row {
+      padding: 11px 13px;
+      border-radius: 12px;
+      background: var(--surface-card);
+      border: 1px solid var(--hairline);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .program-name {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .program-sub {
+      font-size: 0.74rem;
+      color: var(--ink-muted);
+    }
+    .notice-box {
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--app-tint);
+      border: 1px solid var(--app-tint-border);
+      color: var(--app-ink);
+      font-size: 0.76rem;
+      line-height: 1.55;
+    }
+    .metric-val {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 0.86rem;
+      color: var(--app-ink);
+    }
+    .status-chip {
+      font-size: 0.68rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--app-tint);
+      color: var(--app-ink);
+    }
+    .subtle-details summary {
+      cursor: pointer;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      padding: 8px 4px;
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-stage">Skip to CivicBrief stage</a>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <filter id="cvd-protanopia"><feColorMatrix type="matrix" values="0.152286 1.052583 -0.204868 0 0  0.114503 0.786281 0.099216 0 0  -0.003882 -0.048116 1.051998 0 0  0 0 0 1 0" /></filter>
+      <filter id="cvd-deuteranopia"><feColorMatrix type="matrix" values="0.367322 0.860646 -0.227968 0 0  0.280085 0.672501 0.047413 0 0  -0.011820 0.042940 0.968881 0 0  0 0 0 1 0" /></filter>
+      <filter id="cvd-tritanopia"><feColorMatrix type="matrix" values="1.255528 -0.076749 -0.178779 0 0  -0.078411 0.930809 0.147602 0 0  0.004733 0.691367 0.303900 0 0  0 0 0 1 0" /></filter>
+    </defs>
+  </svg>
+
+  <div
+    id="likulabs-shell"
+    class="hub-shell"
+    data-app="civicbrief"
+    data-theme-pref="pastel"
+    data-resolved-theme="pastel"
+    data-immersion="window"
+    data-reduced-transparency="false"
+    data-reduced-motion="false"
+  >
+    <canvas id="ambient-canvas" aria-hidden="true"></canvas>
+
+    <header class="hub-header">
+      <div class="hub-header-inner">
+        <div class="brand-menu-anchor">
+          <button
+            type="button"
+            id="brand-menu-btn"
+            class="liquid-glass brand-pill"
+            aria-expanded="false"
+            aria-controls="brand-dropdown"
+            aria-haspopup="true"
+          >
+            <span class="brand-emblem" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                <circle cx="12" cy="12" r="8.2" stroke="currentColor" stroke-width="1.8" />
+                <path d="M5.5 12H9L10.8 8.5L13.2 15.5L15 12H18.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+            <span class="brand-text">
+              <span class="brand-title">LikuLabs</span>
+              <span class="brand-subtitle">CivicBrief &middot; CivicPulse</span>
+            </span>
+            <svg id="brand-chevron" class="brand-chevron" width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <button type="button" id="btn-exit-immersive" class="liquid-glass exit-immersive-btn" hidden aria-label="Exit immersive stage">
+            <span aria-hidden="true">&#8690;</span>
+            <span>Exit Immersive (Esc)</span>
+          </button>
+
+          <div id="brand-dropdown" class="brand-dropdown" hidden role="dialog" aria-label="LikuLabs Studio Menu">
+            <div class="menu-nav-list" role="menu">
+              <button type="button" data-menu-panel="settings" class="menu-nav-btn is-active" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.6" /><path d="M10 3V5M10 15V17M3 10H5M15 10H17" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+                  <span>Settings</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-settings-badge">Pastel &middot; Window</span>
+              </button>
+              <button type="button" data-menu-panel="login" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="6.8" r="3.2" stroke="currentColor" stroke-width="1.6" /><path d="M4.2 16.2C5.2 13.6 7.3 12.2 10 12.2C12.7 12.2 14.8 13.6 15.8 16.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+                  <span id="menu-login-label">Login</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-login-badge">Sign In &middot; SSO</span>
+              </button>
+              <button type="button" data-menu-panel="about" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6" /><path d="M10 9V13.8M10 6.5H10.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
+                  <span>About Us</span>
+                </span>
+                <span class="menu-nav-meta">LikuLabs Studio</span>
+              </button>
+            </div>
+
+            <div id="panel-settings" class="menu-panel">
+              <div class="setting-group">
+                <p class="setting-label">Appearance</p>
+                <div class="segmented-control segmented-4" role="radiogroup" aria-label="Appearance mode">
+                  <button type="button" data-theme-choice="pastel" class="seg-btn is-active" aria-checked="true" role="radio">Pastel</button>
+                  <button type="button" data-theme-choice="light" class="seg-btn" aria-checked="false" role="radio">Light</button>
+                  <button type="button" data-theme-choice="dark" class="seg-btn" aria-checked="false" role="radio">Dark</button>
+                  <button type="button" data-theme-choice="system" class="seg-btn" aria-checked="false" role="radio">System</button>
+                </div>
+              </div>
+              <div class="setting-group">
+                <div class="setting-header">
+                  <p class="setting-label">Display Stage</p>
+                  <span class="setting-hint">Esc exits immersive</span>
+                </div>
+                <div class="segmented-control segmented-2" role="group" aria-label="Display stage mode">
+                  <button type="button" id="btn-mode-window" class="seg-btn is-active" aria-pressed="true">Window</button>
+                  <button type="button" id="btn-mode-immersive" class="seg-btn" aria-pressed="false">Immersive</button>
+                </div>
+              </div>
+              <div class="vision-section">
+                <p class="setting-label">Vision</p>
+                <div class="vision-grid" role="radiogroup" aria-label="Color vision preview">
+                  <button type="button" data-cvd-choice="normal" class="cvd-btn is-active" aria-checked="true" role="radio">Normal</button>
+                  <button type="button" data-cvd-choice="deuteranopia" class="cvd-btn" aria-checked="false" role="radio">Deuteranopia</button>
+                  <button type="button" data-cvd-choice="protanopia" class="cvd-btn" aria-checked="false" role="radio">Protanopia</button>
+                  <button type="button" data-cvd-choice="tritanopia" class="cvd-btn" aria-checked="false" role="radio">Tritanopia</button>
+                </div>
+                <label class="toggle-row"><span>Reduced Transparency</span><input type="checkbox" id="toggle-reduced-transparency" /></label>
+                <label class="toggle-row"><span>Reduced Motion</span><input type="checkbox" id="toggle-reduced-motion" /></label>
+              </div>
+            </div>
+
+            <div id="panel-login" class="menu-panel" hidden></div>
+
+            <div id="panel-about" class="menu-panel" hidden>
+              <div class="setting-group">
+                <p class="setting-label">About CivicBrief &amp; CivicPulse</p>
+                <p class="menu-copy">
+                  CivicBrief (powered by CivicPulse at LikuLabs) is an informational civic clarity portal for participating Santa Clara County communities. It is not a city service desk, legal representative, benefits agency, or emergency service.
+                </p>
+              </div>
+              <div class="menu-info-box">
+                <div class="menu-info-row"><span class="menu-info-key">Company Hub</span><a class="menu-info-val" href="https://www.likulabs.com">www.likulabs.com</a></div>
+                <div class="menu-info-row"><span class="menu-info-key">Support</span><a class="menu-info-val" href="mailto:support@likulabs.com">support@likulabs.com</a></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Unified Cross-Subdomain Liquid Glass Application Switcher -->
+        <nav class="dock-nav" aria-label="LikuLabs Suite Navigation">
+          <div id="dock-carousel" class="dock-carousel" data-overflow="false">
+            <button type="button" id="dock-prev-btn" class="liquid-glass dock-arrow" aria-label="Previous application">
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M12.25 5.5L7.75 10L12.25 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            </button>
+            <div class="liquid-glass dock-viewport">
+              <div id="liquid-dock" class="liquid-dock" role="navigation" aria-label="Switch LikuLabs applications">
+                <div id="liquid-lens" class="liquid-lens" aria-hidden="true"></div>
+                <a class="dock-tab" href="https://www.likulabs.com" data-nav-app="studio"><span class="dock-glyph" style="color:#1D4B8F;">&#9670;</span><span>LikuLabs</span></a>
+                <a class="dock-tab" href="https://apollo.likulabs.com" data-nav-app="apollo"><span class="dock-glyph" style="color:#145C56;">&#9679;</span><span>Apollo</span></a>
+                <a class="dock-tab" href="https://showoff.likulabs.com" data-nav-app="showoff"><span class="dock-glyph" style="color:#7A480B;">&#9635;</span><span>Showoff</span></a>
+                <a class="dock-tab" href="https://civicbrief.likulabs.com" aria-current="page" aria-selected="true" data-nav-app="civicbrief"><span class="dock-glyph" style="color:#483686;">&#9680;</span><span>CivicBrief</span></a>
+              </div>
+            </div>
+            <button type="button" id="dock-next-btn" class="liquid-glass dock-arrow" aria-label="Next application">
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M7.75 5.5L12.25 10L7.75 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-stage" class="hub-main">
+      <div class="stage-wrap">
+        <section class="spatial-window">
+          <div class="hero-header">
+            <div class="hero-copy">
+              <div class="hero-meta-row">
+                <span class="app-pill">&#9680; CivicBrief Live Database</span>
+                <span class="hero-domain">civicbrief.likulabs.com</span>
+              </div>
+              <h1 class="hero-title" style="font-size:clamp(1.6rem,3vw,2.2rem);margin-bottom:8px;">Clear civic briefs, county to nation.</h1>
+              <p class="hero-body" style="margin:0;">
+                Select any covered jurisdiction to inspect live budgets, hearings, and official filings, run browser-local anonymous benefit screening, or sync personal civic notes with your LikuLabs Account.
+              </p>
+            </div>
+            <div class="hero-actions" style="align-items:center;">
+              <label class="auth-field" style="min-width:220px;">
+                <span>Active Jurisdiction</span>
+                <select id="cb-jur-select" class="auth-input" aria-label="Select civic jurisdiction"></select>
+              </label>
+              <button type="button" id="cb-pin-btn" class="btn btn-secondary btn-sm">Pin to Account</button>
+            </div>
+          </div>
+
+          <!-- Minimalist Spatial Layering: Breadcrumb + Focused Workspace Tabs -->
+          <div class="civic-bar" style="margin-bottom:14px;">
+            <nav id="cb-breadcrumb" class="civic-crumb" aria-label="Jurisdiction hierarchy"></nav>
+            <span id="cb-db-status" class="status-chip mono">Connecting to CivicBrief DB&hellip;</span>
+          </div>
+
+          <div class="workspace-tabs" role="tablist" aria-label="CivicBrief workspace views" style="margin-bottom:16px;">
+            <button type="button" class="workspace-tab is-active" data-cb-tab="brief" role="tab" aria-selected="true">Brief &amp; Budgets</button>
+            <button type="button" class="workspace-tab" data-cb-tab="screener" role="tab" aria-selected="false">Assistance Screener</button>
+            <button type="button" class="workspace-tab" data-cb-tab="notes" role="tab" aria-selected="false">My Incident Notes</button>
+            <button type="button" class="workspace-tab" data-cb-tab="rollout" role="tab" aria-selected="false">National Rollout</button>
+          </div>
+
+          <!-- TAB 1: Live D1 Civic Brief, Budgets, Hearings & Official Filings -->
+          <div id="cb-view-brief" data-cb-panel="brief" class="stack-sm">
+            <div class="split-grid">
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Fiscal Ledger &amp; Budgets</h2>
+                    <p id="cb-brief-subtitle" class="section-caption" style="margin:2px 0 0;">Live metrics from likulabs-civicbrief-db</p>
+                  </div>
+                  <span id="cb-coverage-pill" class="app-pill">Live</span>
+                </div>
+                <div id="cb-metrics-list" class="passport-card"></div>
+              </div>
+
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Policy Proposals &amp; Hearings</h2>
+                    <p class="section-caption" style="margin:2px 0 0;">Official agendas, deadlines, and local clerk portals</p>
+                  </div>
+                </div>
+                <div id="cb-proposals-list" class="passport-card"></div>
+                <div id="cb-events-list" class="passport-card"></div>
+                <div id="cb-filings-list" class="menu-info-box"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: Browser-Local Anonymous Benefit & Rent Screener (backed by D1 ZIP resolution) -->
+          <div id="cb-view-screener" data-cb-panel="screener" hidden>
+            <div id="benefit-screener" class="split-grid">
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Presumptive Multi-Benefit Screener</h2>
+                    <p class="section-caption" style="margin:2px 0 0;">Zero names, SSNs, or emails &mdash; income stays 100% local in your browser</p>
+                  </div>
+                  <span class="app-pill">Zero-PII Local</span>
+                </div>
+
+                <div class="screener-grid">
+                  <label class="auth-field">
+                    <span>5-Digit US ZIP Code</span>
+                    <input type="text" id="cb-zip" class="auth-input mono" value="94022" maxlength="10" placeholder="e.g. 94022 or 94041" />
+                  </label>
+                  <label class="auth-field">
+                    <span>Quick Sample ZIP</span>
+                    <select id="cb-city-select" class="auth-input">
+                      <option value="94022">Los Altos / Los Altos Hills (94022)</option>
+                      <option value="94041">Mountain View (94041)</option>
+                      <option value="94086">Sunnyvale (94086)</option>
+                      <option value="95112">San Jos&eacute; (95112)</option>
+                      <option value="94301">Palo Alto (94301)</option>
+                      <option value="94102">San Francisco (94102)</option>
+                      <option value="90012">Los Angeles (90012)</option>
+                    </select>
+                  </label>
+                  <label class="auth-field">
+                    <span>Household Size</span>
+                    <input type="number" id="cb-household" class="auth-input mono" value="3" min="1" max="10" />
+                  </label>
+                  <label class="auth-field">
+                    <span>Monthly Gross Income (USD)</span>
+                    <input type="number" id="cb-income" class="auth-input mono" value="3400" min="0" step="100" />
+                  </label>
+                </div>
+
+                <div class="notice-box">
+                  <strong>Integrity Notice:</strong> Unrecognized or ZIP+4 inputs stay explicitly unresolved rather than guessed. Outputs are preliminary screens &mdash; not an approval, award, or legal filing. For emergencies, call <strong>911</strong>.
+                </div>
+              </div>
+
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Anonymous Eligibility Passport</h2>
+                    <p id="cb-jurisdiction-label" class="section-caption" style="margin:2px 0 0;">Los Altos / Los Altos Hills (ZIP 94022)</p>
+                  </div>
+                  <span id="cb-fpl-badge" class="app-pill mono">~153% FPL</span>
+                </div>
+                <div id="cb-passport-body" class="passport-card"></div>
+                <div id="cb-rent-box" class="menu-info-box"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Authenticated Personal Incident Notes (persisted to D1 via LikuLabs SSO) -->
+          <div id="cb-view-notes" data-cb-panel="notes" hidden>
+            <div class="split-grid">
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Record a Personal Civic Note</h2>
+                    <p class="section-caption" style="margin:2px 0 0;">Synced to your LikuLabs Account in likulabs-civicbrief-db</p>
+                  </div>
+                  <span class="app-pill">Non-311 Note</span>
+                </div>
+
+                <div class="notice-box">
+                  <strong>Not an Official 311 Filing:</strong> Saving a note stores a private record in your CivicBrief account only. It does not contact a city desk or dispatch responders.
+                </div>
+
+                <form id="cb-note-form" class="auth-form">
+                  <div class="screener-grid">
+                    <label class="auth-field">
+                      <span>Category</span>
+                      <select id="cb-note-category" class="auth-input">
+                        <option value="Street &amp; Sidewalk">Street &amp; Sidewalk</option>
+                        <option value="Street Lighting">Street Lighting</option>
+                        <option value="Housing &amp; Tenant">Housing &amp; Tenant</option>
+                        <option value="Parks &amp; Water">Parks &amp; Water</option>
+                        <option value="Public Meeting Note">Public Meeting Note</option>
+                      </select>
+                    </label>
+                    <label class="auth-field">
+                      <span>Cross-Street / Area (Optional)</span>
+                      <input type="text" id="cb-note-street" class="auth-input" maxlength="120" placeholder="e.g. Castro St &amp; Villa St" />
+                    </label>
+                  </div>
+                  <label class="auth-field">
+                    <span>Title</span>
+                    <input type="text" id="cb-note-title" class="auth-input" required minlength="3" maxlength="120" placeholder="Short summary of observation" />
+                  </label>
+                  <label class="auth-field">
+                    <span>Details</span>
+                    <textarea id="cb-note-desc" class="auth-input" rows="3" required minlength="5" maxlength="1000" placeholder="Describe what you observed without sensitive PII..."></textarea>
+                  </label>
+                  <button type="submit" class="btn btn-primary btn-sm">Save Note to CivicBrief DB</button>
+                  <p id="cb-note-feedback" class="section-caption" role="status"></p>
+                </form>
+              </div>
+
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Saved Cities &amp; My Notes</h2>
+                    <p id="cb-notes-auth-hint" class="section-caption" style="margin:2px 0 0;">Sign in via LikuLabs &blacktriangledown; to load synced records</p>
+                  </div>
+                </div>
+                <div id="cb-saved-jurs" class="hotspot-chips"></div>
+                <div id="cb-notes-list" class="passport-card"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 4: California -> National Rollout Directory & Coverage Request Queue -->
+          <div id="cb-view-rollout" data-cb-panel="rollout" hidden class="stack-sm">
+            <div class="split-grid">
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Active Coverage Directory</h2>
+                    <p class="section-caption" style="margin:2px 0 0;">Growing from Santa Clara County across California and nationwide</p>
+                  </div>
+                  <span id="cb-total-jurs" class="app-pill mono">15 jurisdictions</span>
+                </div>
+                <div id="cb-directory-list" class="passport-card"></div>
+              </div>
+
+              <div class="stage-card stack-sm">
+                <div class="detail-card-head">
+                  <div>
+                    <h2 class="section-kicker" style="color:var(--app-ink);">Request Your County or City</h2>
+                    <p class="section-caption" style="margin:2px 0 0;">Prioritize the next California county or US state pack in D1</p>
+                  </div>
+                </div>
+                <form id="cb-coverage-form" class="auth-form">
+                  <div class="screener-grid">
+                    <label class="auth-field">
+                      <span>5-Digit US ZIP</span>
+                      <input type="text" id="cb-req-zip" class="auth-input mono" required maxlength="5" placeholder="e.g. 92101 or 10001" />
+                    </label>
+                    <label class="auth-field">
+                      <span>State (2-Letter)</span>
+                      <input type="text" id="cb-req-state" class="auth-input mono" required maxlength="2" placeholder="CA" />
+                    </label>
+                  </div>
+                  <label class="auth-field">
+                    <span>City or County Name</span>
+                    <input type="text" id="cb-req-city" class="auth-input" required minlength="2" maxlength="80" placeholder="e.g. San Diego County" />
+                  </label>
+                  <button type="submit" class="btn btn-primary btn-sm">Add to National Rollout Queue</button>
+                  <p id="cb-req-feedback" class="section-caption" role="status"></p>
+                </form>
+                <div id="cb-queue-list" class="passport-card"></div>
+              </div>
+            </div>
+
+            <details class="stage-card subtle-details" id="civic-walkthrough">
+              <summary>Inspect 4 CivicPulse Reference Views (Screenshots &amp; Lightbox)</summary>
+              <div class="gallery-section" style="margin-top:12px;">
+                <div class="detail-card-head">
+                  <span class="section-caption">Click numbered pins or open full screen</span>
+                  <button type="button" id="civic-expand-btn" class="btn btn-secondary btn-sm">Expand View &#10530;</button>
+                </div>
+                <div id="civic-gallery-tabs" class="gallery-tabs" role="tablist" aria-label="CivicBrief portal views"></div>
+                <div id="civic-gallery-stage" class="gallery-stage"></div>
+                <div id="civic-gallery-inspector" class="gallery-inspector"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <footer class="hub-footer">
+          <div class="footer-group">
+            <span class="footer-brand">CivicBrief by LikuLabs</span>
+            <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+          </div>
+          <div class="footer-group">
+            <a href="https://www.likulabs.com">LikuLabs Hub</a>
+            <a href="https://apollo.likulabs.com">Apollo</a>
+            <a href="https://showoff.likulabs.com">Showoff</a>
+            <a href="mailto:support@likulabs.com">support@likulabs.com</a>
+          </div>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="interface-lightbox" class="lightbox-backdrop" hidden role="dialog" aria-modal="true" aria-label="Expanded CivicBrief screenshot">
+    <div class="lightbox-card">
+      <div class="lightbox-head">
+        <div>
+          <p id="lightbox-kicker" class="section-kicker"></p>
+          <h2 id="lightbox-title" class="lightbox-title"></h2>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" id="lightbox-prev" class="btn btn-secondary btn-sm">&larr; Prev</button>
+          <button type="button" id="lightbox-next" class="btn btn-secondary btn-sm">Next &rarr;</button>
+          <button type="button" id="lightbox-close" class="btn btn-primary btn-sm">Close (Esc)</button>
+        </div>
+      </div>
+      <div class="lightbox-media"><img id="lightbox-img" src="" alt="" /></div>
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+  </div>
+
+  <script src="auth.js?v=20261227c" defer></script>
+  <script src="app.js?v=20261227c" defer></script>
+</body>
+</html>

@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Showoff — Look ma, no clickers. | LikuLabs</title>
+  <meta name="description" content="Showoff by LikuLabs — minimalist live presentations, interactive teacher classroom lessons, and creator livestream stages backed by Cloudflare D1 &amp; Durable Objects." />
+  <meta name="theme-color" content="#FAF6F0" />
+  <link rel="icon" type="image/svg+xml" href="assets/likulabs-mark.svg" />
+  <link rel="stylesheet" href="styles.css?v=20261227b" />
+  <style>
+    .so-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px;
+      border-radius: 18px;
+      background: var(--surface-recessed);
+      border: 1px solid var(--hairline);
+      margin-bottom: 16px;
+    }
+    .so-tab {
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      padding: 8px 14px;
+      border-radius: 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .so-tab.is-active {
+      background: var(--surface-card);
+      color: var(--app-ink);
+      box-shadow: 0 2px 8px rgba(27, 36, 50, 0.08);
+    }
+    .so-room-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      border-radius: 18px;
+      background: var(--surface-card);
+      border: 1px solid var(--hairline);
+      margin-bottom: 14px;
+    }
+    .so-rx-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .so-rx-btn {
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--surface-card);
+      color: var(--ink-primary);
+      font-size: 0.76rem;
+      cursor: pointer;
+    }
+    .so-rx-btn:hover {
+      background: var(--app-tint);
+      border-color: var(--app-tint-border);
+    }
+    .so-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .so-item {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--surface-card);
+      border: 1px solid var(--hairline);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .so-item-title {
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .so-item-sub {
+      font-size: 0.74rem;
+      color: var(--ink-muted);
+    }
+    .so-form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 560px) {
+      .so-form-grid { grid-template-columns: 1fr; }
+    }
+    .subtle-details summary {
+      cursor: pointer;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      padding: 8px 4px;
+    }
+    .sim-stage-box {
+      padding: 20px;
+      border-radius: 18px;
+      background: var(--surface-recessed);
+      border: 1px solid var(--hairline-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .sim-slide-frame {
+      padding: 22px;
+      border-radius: 16px;
+      background: var(--surface-card);
+      border: 1px solid var(--app-tint-border);
+      min-height: 176px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .sim-controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .sim-caption-bar {
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--app-tint);
+      border: 1px solid var(--app-tint-border);
+      color: var(--app-ink);
+      font-size: 0.78rem;
+      font-weight: 500;
+    }
+    .poll-option-btn {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--hairline);
+      background: var(--surface-card);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .poll-option-btn:hover {
+      border-color: var(--app-tint-border);
+    }
+    .poll-option-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .poll-bar-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 9999px;
+      background: var(--surface-recessed);
+      overflow: hidden;
+    }
+    .poll-bar-fill {
+      height: 100%;
+      border-radius: 9999px;
+      background: var(--app-ink-solid);
+      transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .mode-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.8rem;
+    }
+    .mode-table th,
+    .mode-table td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--hairline);
+      vertical-align: top;
+    }
+    .mode-table th {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-stage">Skip to Showoff stage</a>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <filter id="cvd-protanopia"><feColorMatrix type="matrix" values="0.152286 1.052583 -0.204868 0 0  0.114503 0.786281 0.099216 0 0  -0.003882 -0.048116 1.051998 0 0  0 0 0 1 0" /></filter>
+      <filter id="cvd-deuteranopia"><feColorMatrix type="matrix" values="0.367322 0.860646 -0.227968 0 0  0.280085 0.672501 0.047413 0 0  -0.011820 0.042940 0.968881 0 0  0 0 0 1 0" /></filter>
+      <filter id="cvd-tritanopia"><feColorMatrix type="matrix" values="1.255528 -0.076749 -0.178779 0 0  -0.078411 0.930809 0.147602 0 0  0.004733 0.691367 0.303900 0 0  0 0 0 1 0" /></filter>
+    </defs>
+  </svg>
+
+  <div
+    id="likulabs-shell"
+    class="hub-shell"
+    data-app="showoff"
+    data-theme-pref="pastel"
+    data-resolved-theme="pastel"
+    data-immersion="window"
+    data-reduced-transparency="false"
+    data-reduced-motion="false"
+  >
+    <canvas id="ambient-canvas" aria-hidden="true"></canvas>
+
+    <header class="hub-header">
+      <div class="hub-header-inner">
+        <div class="brand-menu-anchor">
+          <button
+            type="button"
+            id="brand-menu-btn"
+            class="liquid-glass brand-pill"
+            aria-expanded="false"
+            aria-controls="brand-dropdown"
+            aria-haspopup="true"
+          >
+            <span class="brand-emblem" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="5" width="18" height="12" rx="2.6" stroke="currentColor" stroke-width="1.9" />
+                <path d="M8.5 20H15.5M12 17V20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                <path d="M10.2 8.7L15 11L10.2 13.3V8.7Z" fill="currentColor" />
+              </svg>
+            </span>
+            <span class="brand-text">
+              <span class="brand-title">LikuLabs</span>
+              <span class="brand-subtitle">Showoff &middot; Look ma, no clickers.</span>
+            </span>
+            <svg id="brand-chevron" class="brand-chevron" width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <button type="button" id="btn-exit-immersive" class="liquid-glass exit-immersive-btn" hidden aria-label="Exit immersive stage">
+            <span aria-hidden="true">&#8690;</span>
+            <span>Exit Immersive (Esc)</span>
+          </button>
+
+          <div id="brand-dropdown" class="brand-dropdown" hidden role="dialog" aria-label="LikuLabs Studio Menu">
+            <div class="menu-nav-list" role="menu">
+              <button type="button" data-menu-panel="settings" class="menu-nav-btn is-active" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.6" /><path d="M10 3V5M10 15V17M3 10H5M15 10H17" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+                  <span>Settings</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-settings-badge">Pastel &middot; Window</span>
+              </button>
+              <button type="button" data-menu-panel="login" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="6.8" r="3.2" stroke="currentColor" stroke-width="1.6" /><path d="M4.2 16.2C5.2 13.6 7.3 12.2 10 12.2C12.7 12.2 14.8 13.6 15.8 16.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+                  <span id="menu-login-label">Login</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-login-badge">Sign In &middot; SSO</span>
+              </button>
+              <button type="button" data-menu-panel="about" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6" /><path d="M10 9V13.8M10 6.5H10.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
+                  <span>About Us</span>
+                </span>
+                <span class="menu-nav-meta">LikuLabs Studio</span>
+              </button>
+            </div>
+
+            <div id="panel-settings" class="menu-panel">
+              <div class="setting-group">
+                <p class="setting-label">Appearance</p>
+                <div class="segmented-control segmented-4" role="radiogroup" aria-label="Appearance mode">
+                  <button type="button" data-theme-choice="pastel" class="seg-btn is-active" aria-checked="true" role="radio">Pastel</button>
+                  <button type="button" data-theme-choice="light" class="seg-btn" aria-checked="false" role="radio">Light</button>
+                  <button type="button" data-theme-choice="dark" class="seg-btn" aria-checked="false" role="radio">Dark</button>
+                  <button type="button" data-theme-choice="system" class="seg-btn" aria-checked="false" role="radio">System</button>
+                </div>
+              </div>
+              <div class="setting-group">
+                <div class="setting-header">
+                  <p class="setting-label">Display Stage</p>
+                  <span class="setting-hint">Esc exits immersive</span>
+                </div>
+                <div class="segmented-control segmented-2" role="group" aria-label="Display stage mode">
+                  <button type="button" id="btn-mode-window" class="seg-btn is-active" aria-pressed="true">Window</button>
+                  <button type="button" id="btn-mode-immersive" class="seg-btn" aria-pressed="false">Immersive</button>
+                </div>
+              </div>
+              <div class="vision-section">
+                <p class="setting-label">Vision</p>
+                <div class="vision-grid" role="radiogroup" aria-label="Color vision preview">
+                  <button type="button" data-cvd-choice="normal" class="cvd-btn is-active" aria-checked="true" role="radio">Normal</button>
+                  <button type="button" data-cvd-choice="deuteranopia" class="cvd-btn" aria-checked="false" role="radio">Deuteranopia</button>
+                  <button type="button" data-cvd-choice="protanopia" class="cvd-btn" aria-checked="false" role="radio">Protanopia</button>
+                  <button type="button" data-cvd-choice="tritanopia" class="cvd-btn" aria-checked="false" role="radio">Tritanopia</button>
+                </div>
+                <label class="toggle-row"><span>Reduced Transparency</span><input type="checkbox" id="toggle-reduced-transparency" /></label>
+                <label class="toggle-row"><span>Reduced Motion</span><input type="checkbox" id="toggle-reduced-motion" /></label>
+              </div>
+            </div>
+
+            <div id="panel-login" class="menu-panel" hidden></div>
+
+            <div id="panel-about" class="menu-panel" hidden>
+              <div class="setting-group">
+                <p class="setting-label">About Showoff &amp; LikuLabs</p>
+                <p class="menu-copy">
+                  Showoff is LikuLabs' presentation-first workspace for demos, classes, and live audience sessions &mdash; crafted so speakers stay focused on the room instead of slide clickers.
+                </p>
+              </div>
+              <div class="menu-info-box">
+                <div class="menu-info-row"><span class="menu-info-key">Company Hub</span><a class="menu-info-val" href="https://www.likulabs.com">www.likulabs.com</a></div>
+                <div class="menu-info-row"><span class="menu-info-key">Support</span><a class="menu-info-val" href="mailto:support@likulabs.com">support@likulabs.com</a></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Unified Cross-Subdomain Liquid Glass Application Switcher -->
+        <nav class="dock-nav" aria-label="LikuLabs Suite Navigation">
+          <div id="dock-carousel" class="dock-carousel" data-overflow="false">
+            <button type="button" id="dock-prev-btn" class="liquid-glass dock-arrow" aria-label="Previous application">
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M12.25 5.5L7.75 10L12.25 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            </button>
+            <div class="liquid-glass dock-viewport">
+              <div id="liquid-dock" class="liquid-dock" role="navigation" aria-label="Switch LikuLabs applications">
+                <div id="liquid-lens" class="liquid-lens" aria-hidden="true"></div>
+                <a class="dock-tab" href="https://www.likulabs.com" data-nav-app="studio"><span class="dock-glyph" style="color:#1D4B8F;">&#9670;</span><span>LikuLabs</span></a>
+                <a class="dock-tab" href="https://apollo.likulabs.com" data-nav-app="apollo"><span class="dock-glyph" style="color:#145C56;">&#9679;</span><span>Apollo</span></a>
+                <a class="dock-tab" href="https://showoff.likulabs.com" aria-current="page" aria-selected="true" data-nav-app="showoff"><span class="dock-glyph" style="color:#7A480B;">&#9635;</span><span>Showoff</span></a>
+                <a class="dock-tab" href="https://civicbrief.likulabs.com" data-nav-app="civicbrief"><span class="dock-glyph" style="color:#483686;">&#9680;</span><span>CivicBrief</span></a>
+              </div>
+            </div>
+            <button type="button" id="dock-next-btn" class="liquid-glass dock-arrow" aria-label="Next application">
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M7.75 5.5L12.25 10L7.75 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-stage" class="hub-main">
+      <div class="stage-wrap">
+        <section class="spatial-window">
+          <div class="hero-header">
+            <div class="hero-copy">
+              <div class="hero-meta-row">
+                <span class="app-pill">&#9635; Live Stage &middot; Classroom &middot; Stream</span>
+                <span class="hero-domain">showoff.likulabs.com</span>
+              </div>
+              <h1 class="hero-title" style="font-size:clamp(1.6rem,3vw,2.2rem);margin-bottom:8px;">Presentations, lessons &amp; livestreams &mdash; hands-free.</h1>
+              <p class="hero-body" style="margin:0;">
+                Create persistent decks and interactive classroom lessons in D1, launch a live room with a 6-character code, and synchronize slides, polls, Q&amp;A, raised hands, reactions, and captions in real time.
+              </p>
+            </div>
+            <div class="hero-actions" style="align-items:center;">
+              <form id="so-join-form" style="display:flex;gap:6px;align-items:center;">
+                <input type="text" id="so-room-code-input" class="auth-input mono" style="width:128px;text-transform:uppercase;" maxlength="10" placeholder="Room code" value="DEMO01" aria-label="Room join code" />
+                <button type="submit" class="btn btn-primary btn-sm">Join Room</button>
+              </form>
+              <button type="button" id="so-quick-class-btn" class="btn btn-secondary btn-sm">Classroom Demo (CLASS1)</button>
+            </div>
+          </div>
+
+          <div class="so-room-bar">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+              <span id="so-live-pill" class="app-pill mono">ROOM DEMO01</span>
+              <span id="so-room-meta" class="so-item-sub">Connecting to Showoff D1 + Durable Object&hellip;</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+              <span id="so-presence-badge" class="app-pill mono">1 connected</span>
+              <button type="button" id="so-copy-link-btn" class="btn btn-secondary btn-sm">Copy Invite Link</button>
+            </div>
+          </div>
+
+          <div class="so-tabs" role="tablist" aria-label="Showoff workspace views">
+            <button type="button" class="so-tab is-active" data-so-tab="live" role="tab" aria-selected="true">Live Room &amp; Audience</button>
+            <button type="button" class="so-tab" data-so-tab="decks" role="tab" aria-selected="false">Decks &amp; Lesson Studio</button>
+            <button type="button" class="so-tab" data-so-tab="rooms" role="tab" aria-selected="false">Active Rooms &amp; Tour</button>
+          </div>
+
+          <!-- TAB 1: Real D1 + Durable Object Live Stage + Audience / Classroom Companion -->
+          <div id="interactive-stage" data-so-panel="live" class="split-grid">
+            <div class="stage-card stack-sm">
+              <div class="detail-card-head">
+                <div>
+                  <h2 id="so-stage-heading" class="section-kicker" style="color:var(--app-ink);">Live Presenter Stage</h2>
+                  <p id="so-stage-sub" class="section-caption" style="margin:2px 0 0;">Synchronized via Cloudflare D1 &amp; ShowoffRoomDO WebSockets</p>
+                </div>
+                <span id="sim-slide-badge" class="app-pill mono">Slide 1 / 3</span>
+              </div>
+
+              <div class="sim-stage-box">
+                <div class="sim-slide-frame">
+                  <div>
+                    <p id="sim-slide-kicker" class="section-kicker"></p>
+                    <h3 id="sim-slide-title" class="detail-card-title" style="font-size:1.18rem; margin-top:6px;"></h3>
+                    <p id="sim-slide-body" class="detail-card-copy" style="margin-top:8px;"></p>
+                  </div>
+                  <div id="so-stream-banner" class="menu-info-box" hidden></div>
+                  <div id="sim-semantic-box" class="menu-info-box" hidden></div>
+                </div>
+
+                <div id="sim-caption-bar" class="sim-caption-bar" role="status">
+                  Live Caption: Loading room transcript&hellip;
+                </div>
+
+                <div class="sim-controls-row">
+                  <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                    <button type="button" id="sim-prev-btn" class="btn btn-secondary btn-sm">&larr; Prev Slide</button>
+                    <button type="button" id="sim-next-btn" class="btn btn-primary btn-sm">Next Slide &rarr;</button>
+                    <button type="button" id="sim-analyze-btn" class="btn btn-secondary btn-sm">Speaker Cue</button>
+                  </div>
+                  <button type="button" id="so-hand-btn" class="btn btn-secondary btn-sm" aria-pressed="false">&#9995; Raise Hand</button>
+                </div>
+
+                <div class="so-rx-row" aria-label="Live audience reactions">
+                  <span class="so-item-sub">Reactions:</span>
+                  <button type="button" class="so-rx-btn" data-rx="&#128079;">&#128079; <span data-rx-count="&#128079;">0</span></button>
+                  <button type="button" class="so-rx-btn" data-rx="&#128077;">&#128077; <span data-rx-count="&#128077;">0</span></button>
+                  <button type="button" class="so-rx-btn" data-rx="&#127881;">&#127881; <span data-rx-count="&#127881;">0</span></button>
+                  <button type="button" class="so-rx-btn" data-rx="&#128161;">&#128161; <span data-rx-count="&#128161;">0</span></button>
+                  <button type="button" class="so-rx-btn" data-rx="&#129300;">&#129300; <span data-rx-count="&#129300;">0</span></button>
+                  <span id="so-hands-summary" class="so-item-sub mono" style="margin-left:auto;"></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Audience / Classroom Companion -->
+            <div class="stage-card stack-sm">
+              <div class="detail-card-head">
+                <div>
+                  <h2 class="section-kicker" style="color:var(--app-ink);">Audience &amp; Classroom Companion</h2>
+                  <p class="section-caption" style="margin:2px 0 0;">Live polls, student Q&amp;A, and real-time captions persisted in D1</p>
+                </div>
+                <span id="so-ws-badge" class="app-pill">&#9679; Live Sync</span>
+              </div>
+
+              <div class="stack-sm">
+                <p id="so-poll-question" class="setting-label" style="margin-top:2px;">Live Poll</p>
+                <div id="sim-poll-list" class="stack-sm"></div>
+              </div>
+
+              <div class="menu-info-box" style="margin-top:4px;">
+                <p class="setting-label" style="margin:0 0 6px;">Audience &amp; Student Q&amp;A</p>
+                <div id="so-qa-list" class="so-list" style="margin-bottom:8px;"></div>
+                <form id="so-qa-form" class="auth-inline-form">
+                  <input type="text" id="so-qa-input" class="auth-input" placeholder="Ask a live question..." aria-label="Submit live question" maxlength="320" required />
+                  <button type="submit" class="btn btn-secondary btn-sm">Ask</button>
+                </form>
+              </div>
+
+              <div class="menu-info-box">
+                <p class="setting-label" style="margin:0 0 6px;">Live Captions Feed</p>
+                <div id="sim-transcript" class="stack-sm" style="gap:4px; font-size:0.74rem; color:var(--ink-secondary); margin-bottom:6px;"></div>
+                <form id="sim-caption-form" class="auth-inline-form">
+                  <input type="text" id="sim-caption-input" class="auth-input" placeholder="Broadcast a live caption line..." aria-label="Publish caption" maxlength="200" />
+                  <button type="submit" class="btn btn-secondary btn-sm">Publish</button>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: Persistent Deck / Teacher Lesson / Livestream Studio (D1 + SSO) -->
+          <div data-so-panel="decks" hidden class="split-grid">
+            <div class="stage-card stack-sm">
+              <div class="detail-card-head">
+                <div>
+                  <h2 class="section-kicker" style="color:var(--app-ink);">Create Deck, Lesson or Livestream</h2>
+                  <p class="section-caption" style="margin:2px 0 0;">Saved to likulabs-showoff-db under your LikuLabs Account</p>
+                </div>
+              </div>
+              <form id="so-deck-form" class="auth-form">
+                <label class="auth-field">
+                  <span>Title</span>
+                  <input type="text" id="so-deck-title" class="auth-input" required minlength="3" maxlength="120" placeholder="e.g. Week 4: Linear Algebra Vectors" />
+                </label>
+                <div class="so-form-grid">
+                  <label class="auth-field">
+                    <span>Format</span>
+                    <select id="so-deck-mode" class="auth-input">
+                      <option value="presentation">Presentation / Demo</option>
+                      <option value="lesson">Classroom Lesson (Teachers)</option>
+                      <option value="livestream">Livestream Stage</option>
+                    </select>
+                  </label>
+                  <label class="auth-field">
+                    <span>Subject / Topic Tag</span>
+                    <input type="text" id="so-deck-tag" class="auth-input" maxlength="50" placeholder="e.g. Physics, Product, Q&amp;A" />
+                  </label>
+                </div>
+                <label class="auth-field">
+                  <span>Optional Livestream URL (HTTPS)</span>
+                  <input type="url" id="so-deck-stream" class="auth-input" placeholder="https://..." />
+                </label>
+                <label class="auth-field">
+                  <span>Slide Beats (one per line: Title | Subtitle)</span>
+                  <textarea id="so-deck-slides" class="auth-input" rows="4" required placeholder="Opening Hook | Why this matters today&#10;Core Concept | Interactive breakdown&#10;Live Q&amp;A | Poll &amp; student questions"></textarea>
+                </label>
+                <button type="submit" class="btn btn-primary btn-sm">Save &amp; Launch Live Room</button>
+                <p id="so-deck-feedback" class="section-caption" role="status"></p>
+              </form>
+            </div>
+
+            <div class="stage-card stack-sm">
+              <div class="detail-card-head">
+                <div>
+                  <h2 class="section-kicker" style="color:var(--app-ink);">Library: Decks &amp; Lessons</h2>
+                  <p class="section-caption" style="margin:2px 0 0;">Launch a live room from any saved deck or starter template</p>
+                </div>
+              </div>
+              <div id="so-decks-list" class="so-list"></div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Active Live Rooms + Collapsible Reference Screenshots -->
+          <div data-so-panel="rooms" hidden class="stack-sm">
+            <div class="stage-card stack-sm">
+              <div class="detail-card-head">
+                <div>
+                  <h2 class="section-kicker" style="color:var(--app-ink);">Live Public Rooms</h2>
+                  <p class="section-caption" style="margin:2px 0 0;">Jump straight into an active presentation, classroom lesson, or stream room</p>
+                </div>
+              </div>
+              <div id="so-rooms-list" class="so-list"></div>
+            </div>
+
+            <details class="stage-card subtle-details" id="interface-walkthrough">
+              <summary>Inspect 7 Showoff Builder Reference Views (Screenshots &amp; Lightbox)</summary>
+              <div class="gallery-section" style="margin-top:12px;">
+                <div class="detail-card-head">
+                  <span class="section-caption">Click numbered pins or open full screen</span>
+                  <button type="button" id="showoff-expand-btn" class="btn btn-secondary btn-sm">Expand View &#10530;</button>
+                </div>
+                <div id="showoff-gallery-tabs" class="gallery-tabs" role="tablist" aria-label="Showoff interface screens"></div>
+                <div id="showoff-gallery-stage" class="gallery-stage"></div>
+                <div id="showoff-gallery-inspector" class="gallery-inspector"></div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <footer class="hub-footer">
+          <div class="footer-group">
+            <span class="footer-brand">Showoff by LikuLabs</span>
+            <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+          </div>
+          <div class="footer-group">
+            <a href="https://www.likulabs.com">LikuLabs Hub</a>
+            <a href="https://apollo.likulabs.com">Apollo</a>
+            <a href="https://civicbrief.likulabs.com">CivicBrief</a>
+            <a href="mailto:support@likulabs.com">support@likulabs.com</a>
+          </div>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="interface-lightbox" class="lightbox-backdrop" hidden role="dialog" aria-modal="true" aria-label="Expanded Showoff screenshot">
+    <div class="lightbox-card">
+      <div class="lightbox-head">
+        <div>
+          <p id="lightbox-kicker" class="section-kicker"></p>
+          <h2 id="lightbox-title" class="lightbox-title"></h2>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" id="lightbox-prev" class="btn btn-secondary btn-sm">&larr; Prev</button>
+          <button type="button" id="lightbox-next" class="btn btn-secondary btn-sm">Next &rarr;</button>
+          <button type="button" id="lightbox-close" class="btn btn-primary btn-sm">Close (Esc)</button>
+        </div>
+      </div>
+      <div class="lightbox-media"><img id="lightbox-img" src="" alt="" /></div>
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+  </div>
+
+  <script src="auth.js?v=20261227c" defer></script>
+  <script src="app.js?v=20261227c" defer></script>
+</body>
+</html>

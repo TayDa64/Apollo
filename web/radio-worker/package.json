@@ -1,0 +1,16 @@
+{
+  "name": "likulabs-apollo-radio-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-sqlite --experimental-strip-types --no-warnings=ExperimentalWarning --test test/radio.test.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260405.0",
+    "typescript": "^5.8.2",
+    "wrangler": "^4.172.1"
+  }
+}

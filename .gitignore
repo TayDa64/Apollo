@@ -137,6 +137,9 @@ tools/fluidsynth/
 # Exception: self-owned shippable hybrid attack-layer assets
 !assets/attack_samples/**/*.wav
 
+# Exception: self-owned Apollo showcase stem previews for likulabs.com hub
+!web/hub/assets/audio/*.mp3
+
 # Exception: never ignore checked-in test fixtures (JSON, MIDI, or audio)
 !tests/fixtures/
 !tests/fixtures/**

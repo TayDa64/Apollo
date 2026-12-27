@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "likulabs-civicbrief-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "civic-api.likulabs.com",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "CIVIC_DB",
+      "database_name": "likulabs-civicbrief-db",
+      "database_id": "a2713274-78a7-4c7c-bf19-21cdeb06d57d"
+    }
+  ],
+  "services": [
+    {
+      "binding": "AUTH_SERVICE",
+      "service": "likulabs-auth-api"
+    }
+  ]
+}
