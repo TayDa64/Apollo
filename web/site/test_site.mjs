@@ -97,15 +97,15 @@ test("G23D-01.2: zero forbidden repository-host links anywhere in web/site/", ()
   }
 });
 
-test("G23D-01.3: LikuLabs branding & support@likulabs.cloud present, zero personal street addresses", () => {
+test("G23D-01.3: LikuLabs branding & support@likulabs.com present, zero personal street addresses", () => {
   const streetPattern = /\b\d{3,5}\s+[A-Z][a-z]+\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place)\b/;
 
   for (const htmlFile of HTML_FILES) {
     const html = readSiteFile(htmlFile);
     assert.ok(html.includes("LikuLabs"), `${htmlFile} must reference LikuLabs`);
     assert.ok(
-      html.includes("support@likulabs.cloud"),
-      `${htmlFile} must include support@likulabs.cloud`
+      html.includes("support@likulabs.com"),
+      `${htmlFile} must include support@likulabs.com`
     );
     assert.equal(
       streetPattern.test(html),
@@ -197,7 +197,7 @@ test("G23D-01.6: manifest.json is valid JSON with Core, Offline Models, and Deve
   assert.equal(manifest.schema_version, "apollo_release_manifest_v1");
   assert.equal(manifest.product, "Apollo");
   assert.equal(manifest.publisher, "LikuLabs");
-  assert.equal(manifest.support_email, "support@likulabs.cloud");
+  assert.equal(manifest.support_email, "support@likulabs.com");
 
   assert.equal(manifest.bundles.core.filename, "ApolloSetup-v1.0.0.exe");
   assert.equal(manifest.bundles.core.requires_license, false);
@@ -265,21 +265,24 @@ test("G23D-01.9: app.js parses cleanly, exposes configurable window.APOLLO_CONFI
   script.runInNewContext(defaultSandbox);
   const cfg = defaultSandbox.window.APOLLO_CONFIG;
   assert.ok(cfg, "window.APOLLO_CONFIG must be initialized");
-  assert.equal(cfg.apiBaseUrl, "https://apollo-license-api.liku408.workers.dev");
-  assert.equal(cfg.customApiBaseUrl, "https://api.likulabs.cloud");
+  assert.equal(cfg.apiBaseUrl, "https://api.likulabs.com");
+  assert.equal(cfg.customApiBaseUrl, "https://api.likulabs.com");
   assert.ok(cfg.downloadsBaseUrl.startsWith("https://"));
   assert.equal(cfg.plans.apollo_pro_monthly.lookupKey, "apollo_pro_monthly");
   assert.equal(cfg.plans.apollo_pro_annual.lookupKey, "apollo_pro_annual");
   assert.equal(cfg.plans.apollo_founder_lifetime.lookupKey, "apollo_founder_lifetime");
 
-  // 2. Clean apiBaseUrl override check (for custom domain swap)
+  // 2. Clean apiBaseUrl override check (for legacy Workers fallback or staging swap)
   const overrideSandbox = {
     window: {
-      APOLLO_CONFIG: { apiBaseUrl: "https://api.likulabs.cloud" }
+      APOLLO_CONFIG: { apiBaseUrl: "https://apollo-license-api.liku408.workers.dev" }
     }
   };
   script.runInNewContext(overrideSandbox);
-  assert.equal(overrideSandbox.window.APOLLO_CONFIG.apiBaseUrl, "https://api.likulabs.cloud");
+  assert.equal(
+    overrideSandbox.window.APOLLO_CONFIG.apiBaseUrl,
+    "https://apollo-license-api.liku408.workers.dev"
+  );
   assert.equal(
     overrideSandbox.window.APOLLO_CONFIG.plans.apollo_founder_lifetime.lookupKey,
     "apollo_founder_lifetime"
@@ -642,14 +645,14 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
   await new Promise((resolve) => setTimeout(resolve, 25));
 
   assert.deepEqual(fallbackUrls, [
-    "https://apollo-license-api.liku408.workers.dev/v1/manifest",
+    "https://api.likulabs.com/v1/manifest",
     "./manifest.json"
   ]);
   assert.equal(domA.map["[data-core-size]"][0].textContent, "162 MB");
   assert.equal(domA.map["[data-model-pack-size]"][0].textContent, "12.7 GB");
   assert.equal(
     domA.map["[data-core-download]"][0].getAttribute("href"),
-    "https://apollo-license-api.liku408.workers.dev/v1/downloads/core"
+    "https://api.likulabs.com/v1/downloads/core"
   );
   assert.equal(domA.map["[data-manifest-status]"][0].textContent, "Local manifest.json fallback");
 
@@ -668,7 +671,7 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
           latest_version: "1.0.2",
           core: {
             filename: "ApolloSetup-v1.0.2.exe",
-            download_url: "https://apollo-license-api.liku408.workers.dev/v1/downloads/core",
+            download_url: "https://api.likulabs.com/v1/downloads/core",
             size_bytes: 382730240,
             installed_size_mb: 950,
             sha256: realHash
@@ -684,7 +687,7 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
   });
   await new Promise((resolve) => setTimeout(resolve, 25));
 
-  assert.deepEqual(liveUrls, ["https://apollo-license-api.liku408.workers.dev/v1/manifest"]);
+  assert.deepEqual(liveUrls, ["https://api.likulabs.com/v1/manifest"]);
   assert.equal(domB.map["[data-release-version]"][0].textContent, "v1.0.2");
   assert.equal(domB.map["[data-core-size]"][0].textContent, "365 MB");
   assert.equal(domB.map["[data-model-pack-size]"][0].textContent, "12.7 GB");
@@ -696,7 +699,7 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
   );
   assert.equal(
     domB.map["[data-manifest-link]"][0].getAttribute("href"),
-    "https://apollo-license-api.liku408.workers.dev/v1/manifest"
+    "https://api.likulabs.com/v1/manifest"
   );
   assert.equal(domB.map["[data-manifest-status]"][0].textContent, "Live /v1/manifest synced");
 });

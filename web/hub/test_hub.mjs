@@ -1,0 +1,270 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const HUB_DIR = __dirname;
+
+const REQUIRED_FILES = [
+  "index.html",
+  "styles.css",
+  "app.js",
+  "assets/likulabs-mark.svg",
+  "assets/apollo-logo.svg",
+  "test_hub.mjs"
+];
+
+function walkFiles(dir, acc = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, acc);
+    } else if (entry.isFile()) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
+function readHubFile(relPath) {
+  return fs.readFileSync(path.join(HUB_DIR, relPath), "utf8");
+}
+
+test("HUB-01: all required likulabs.com hub files exist and are non-empty", () => {
+  for (const rel of REQUIRED_FILES) {
+    const full = path.join(HUB_DIR, rel);
+    assert.ok(fs.existsSync(full), `Missing required hub file: ${rel}`);
+    assert.ok(fs.statSync(full).size > 0, `Hub file is empty: ${rel}`);
+  }
+});
+
+test("HUB-02: strictly zero external CDNs, trackers, repository-host links, or PII leaks", () => {
+  const forbiddenSubstrings = [
+    ["git", "hub.com"].join(""),
+    ["git", "lab.com"].join(""),
+    ["bit", "bucket.org"].join(""),
+    "gstatic.com",
+    "tailwindcss",
+    "fonts.googleapis.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "likulabs.cloud",
+    "workers.dev",
+    "pages.dev"
+  ];
+  const streetPattern =
+    /\b\d{3,5}\s+[A-Z][a-z]+\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place)\b/;
+  const userPathPattern = /[A-Za-z]:[\\/]Users[\\/]/i;
+
+  for (const full of walkFiles(HUB_DIR)) {
+    const rel = path.relative(HUB_DIR, full).replace(/\\/g, "/");
+    if (rel === "test_hub.mjs") continue;
+    const raw = fs.readFileSync(full, "utf8");
+    const lower = raw.toLowerCase();
+
+    for (const token of forbiddenSubstrings) {
+      assert.equal(lower.includes(token), false, `Forbidden reference "${token}" found in ${rel}`);
+    }
+    assert.equal(streetPattern.test(raw), false, `Possible street address detected in ${rel}`);
+    assert.equal(userPathPattern.test(raw), false, `Local Windows user path leaked in ${rel}`);
+  }
+});
+
+test("HUB-03: canonical LikuLabs branding, support@likulabs.com, Vision menu, and zero visible HIG label", () => {
+  const html = readHubFile("index.html");
+  assert.ok(html.includes("LikuLabs"));
+  assert.ok(html.includes("support@likulabs.com"));
+  assert.ok(html.includes("https://apollo.likulabs.com"));
+  assert.ok(html.includes('id="brand-dropdown"'));
+  assert.ok(html.includes('data-menu-panel="settings"'));
+  assert.ok(html.includes('data-menu-panel="login"'));
+  assert.ok(html.includes('data-menu-panel="about"'));
+  assert.ok(html.includes(">Vision<"));
+  assert.ok(html.includes('id="dock-prev-btn"'));
+  assert.ok(html.includes('id="dock-next-btn"'));
+
+  for (const mode of ["pastel", "light", "dark", "system"]) {
+    assert.ok(html.includes(`data-theme-choice="${mode}"`), `Missing appearance mode: ${mode}`);
+  }
+  for (const cvd of ["normal", "deuteranopia", "protanopia", "tritanopia"]) {
+    assert.ok(html.includes(`data-cvd-choice="${cvd}"`), `Missing vision filter choice: ${cvd}`);
+  }
+
+  const bodyOnly = html.slice(html.indexOf("<body"));
+  assert.equal(/>[^<]*\bHIG\b[^<]*</.test(bodyOnly), false, "Visible UI must not display 'HIG' label");
+});
+
+test("HUB-04: app.js compiles, locks self-contained suite (LikuLabs, Apollo, Showoff, CivicBrief), and wraps carousel infinitely", () => {
+  const js = readHubFile("app.js");
+  const script = new vm.Script(js, { filename: "web/hub/app.js" });
+  const sandbox = { window: {} };
+  script.runInNewContext(sandbox);
+
+  const hub = sandbox.window.LIKULABS_HUB;
+  assert.ok(hub, "window.LIKULABS_HUB must be initialized");
+  assert.deepEqual(
+    Array.from(hub.APPS, (a) => a.id),
+    ["studio", "apollo", "showoff", "civicbrief"]
+  );
+  assert.equal(hub.DEFAULT_MANIFEST_URL, "https://api.likulabs.com/v1/manifest");
+  assert.equal(hub.DEFAULT_CORE_DOWNLOAD_URL, "https://api.likulabs.com/v1/downloads/core");
+
+  // Confirm Showoff tagline & CivicBrief / CivicPulse framing
+  const showoff = hub.APPS.find((a) => a.id === "showoff");
+  const civic = hub.APPS.find((a) => a.id === "civicbrief");
+  assert.match(showoff.tagline, /look ma, no clickers/i);
+  assert.match(civic.tagline, /civicpulse/i);
+  assert.equal(showoff.primaryCta.href.startsWith("mailto:support@likulabs.com"), true);
+  assert.equal(civic.primaryCta.href.startsWith("mailto:support@likulabs.com"), true);
+
+  // Infinite carousel index wrap-around
+  assert.equal(hub.stepCarouselIndex(0, -1, 4), 3);
+  assert.equal(hub.stepCarouselIndex(3, 1, 4), 0);
+  assert.equal(hub.stepCarouselIndex(1, 1, 4), 2);
+  assert.equal(hub.stepCarouselIndex(2, -1, 4), 1);
+
+  // Hash resolution
+  assert.equal(hub.resolveAppIndexFromHash("#apollo"), 1);
+  assert.equal(hub.resolveAppIndexFromHash("#showoff"), 2);
+  assert.equal(hub.resolveAppIndexFromHash("#civicbrief"), 3);
+  assert.equal(hub.resolveAppIndexFromHash("#unknown"), -1);
+
+  // Byte size formatting
+  assert.equal(hub.formatByteSize(169975168, "162 MB"), "162 MB");
+  assert.equal(hub.formatByteSize(13597961601, "12.7 GB"), "12.7 GB");
+});
+
+test("HUB-05: overflow detection enables infinite-carousel arrows and updates state cleanly in mock DOM", () => {
+  const js = readHubFile("app.js");
+  const script = new vm.Script(js, { filename: "web/hub/app.js" });
+
+  function makeEl(id = "") {
+    const attrs = new Map();
+    const listeners = {};
+    const classes = new Set();
+    const children = [];
+    const el = {
+      id,
+      hidden: false,
+      checked: false,
+      textContent: "",
+      innerHTML: "",
+      offsetLeft: 0,
+      offsetWidth: 110,
+      scrollWidth: 440,
+      clientWidth: 320,
+      scrollLeft: 0,
+      dataset: {},
+      style: {
+        props: {},
+        setProperty(k, v) {
+          this.props[k] = v;
+        }
+      },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (typeof force === "boolean") {
+            if (force) classes.add(c);
+            else classes.delete(c);
+            return force;
+          }
+          if (classes.has(c)) { classes.delete(c); return false; }
+          classes.add(c); return true;
+        },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      dispatch(ev, payload = {}) {
+        for (const fn of listeners[ev] || []) fn(payload);
+      },
+      appendChild(child) {
+        child.offsetLeft = children.length * 110;
+        children.push(child);
+        return child;
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      contains() { return false; },
+      scrollTo(opts) {
+        if (opts && typeof opts.left === "number") el.scrollLeft = opts.left;
+      },
+      _children: children,
+      _attrs: attrs
+    };
+    return el;
+  }
+
+  const byId = {
+    "likulabs-shell": makeEl("likulabs-shell"),
+    "stage-content": makeEl("stage-content"),
+    "dock-carousel": makeEl("dock-carousel"),
+    "liquid-dock": makeEl("liquid-dock"),
+    "liquid-lens": makeEl("liquid-lens"),
+    "dock-prev-btn": makeEl("dock-prev-btn"),
+    "dock-next-btn": makeEl("dock-next-btn"),
+    "dock-hint": makeEl("dock-hint"),
+    "top-context-label": makeEl("top-context-label"),
+    "brand-menu-btn": makeEl("brand-menu-btn"),
+    "brand-chevron": makeEl("brand-chevron"),
+    "brand-dropdown": makeEl("brand-dropdown"),
+    "menu-settings-badge": makeEl("menu-settings-badge"),
+    "btn-exit-immersive": makeEl("btn-exit-immersive"),
+    "btn-mode-window": makeEl("btn-mode-window"),
+    "btn-mode-immersive": makeEl("btn-mode-immersive"),
+    "toggle-reduced-transparency": makeEl("toggle-reduced-transparency"),
+    "toggle-reduced-motion": makeEl("toggle-reduced-motion"),
+    "panel-settings": makeEl("panel-settings"),
+    "panel-login": makeEl("panel-login"),
+    "panel-about": makeEl("panel-about")
+  };
+  byId["brand-dropdown"].hidden = true;
+
+  const doc = {
+    readyState: "complete",
+    documentElement: makeEl("html"),
+    getElementById(id) { return byId[id] || null; },
+    createElement() { return makeEl(); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const sandbox = {
+    window: {
+      location: { hash: "", pathname: "/" },
+      addEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {} })
+    },
+    document: doc,
+    setTimeout: (fn) => fn()
+  };
+
+  script.runInNewContext(sandbox);
+  const hub = sandbox.window.LIKULABS_HUB;
+
+  // Narrow dock (scrollWidth 440 > clientWidth 320) -> overflow arrows enabled
+  assert.equal(hub.getState().overflowing, true);
+  assert.equal(byId["dock-carousel"].dataset.overflow, "true");
+
+  // Click prev arrow from index 0 -> wraps infinitely to index 3 (civicbrief)
+  byId["dock-prev-btn"].dispatch("click");
+  assert.equal(hub.getState().activeAppId, "civicbrief");
+
+  // Click next arrow from index 3 -> wraps infinitely back to index 0 (studio)
+  byId["dock-next-btn"].dispatch("click");
+  assert.equal(hub.getState().activeAppId, "studio");
+
+  // Wide dock (scrollWidth 440 <= clientWidth 560) -> overflow arrows hidden cleanly
+  byId["liquid-dock"].clientWidth = 560;
+  hub.syncDockMetrics();
+  assert.equal(hub.getState().overflowing, false);
+  assert.equal(byId["dock-carousel"].dataset.overflow, "false");
+});

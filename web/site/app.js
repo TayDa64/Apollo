@@ -6,38 +6,38 @@
   "use strict";
 
   // Cleanly configurable runtime configuration.
-  // Override via window.APOLLO_CONFIG before app.js loads (e.g., to flip
-  // apiBaseUrl from Cloudflare Workers default to https://api.likulabs.cloud).
-  const DEFAULT_API_BASE = "https://apollo-license-api.liku408.workers.dev";
+  // Override via window.APOLLO_CONFIG before app.js loads if pointing to a
+  // staging or legacy Workers endpoint.
+  const DEFAULT_API_BASE = "https://api.likulabs.com";
 
   const DEFAULT_CONFIG = {
     apiBaseUrl: DEFAULT_API_BASE,
-    customApiBaseUrl: "https://api.likulabs.cloud",
-    downloadsBaseUrl: "https://downloads.likulabs.cloud",
+    customApiBaseUrl: "https://api.likulabs.com",
+    downloadsBaseUrl: "https://api.likulabs.com",
     coreInstallerPath: "/v1/downloads/core",
     coreInstallerFilename: "ApolloSetup-v1.0.0.exe",
     coreDownloadUrl: DEFAULT_API_BASE + "/v1/downloads/core",
     manifestUrl: DEFAULT_API_BASE + "/v1/manifest",
     fallbackManifestUrl: "./manifest.json",
-    supportEmail: "support@likulabs.cloud",
+    supportEmail: "support@likulabs.com",
     plans: {
       apollo_pro_monthly: {
         lookupKey: "apollo_pro_monthly",
-        stripePriceId: "price_1UnnerRV6rqYeqQEZ7Mk8DPT",
+        stripePriceId: "price_1UpESiRi1Ut8a9igTmhvv52C",
         amount: "$9",
         interval: "/month",
         billingNote: "Billed monthly via Stripe. Cancel anytime."
       },
       apollo_pro_annual: {
         lookupKey: "apollo_pro_annual",
-        stripePriceId: "price_1UnnerRV6rqYeqQEI1KciYnV",
+        stripePriceId: "price_1UpETHRi1Ut8a9igHKKd4a7x",
         amount: "$79",
         interval: "/year",
         billingNote: "Save 27% vs monthly ($6.58/mo effective). Cancel anytime."
       },
       apollo_founder_lifetime: {
         lookupKey: "apollo_founder_lifetime",
-        stripePriceId: "price_1UnnerRV6rqYeqQEGhZSJJKa",
+        stripePriceId: "price_1UpETVRi1Ut8a9igxjkITnhX",
         amount: "$99",
         interval: "one-time",
         billingNote: "Limited Holiday Offer. Permanent v1 Pro Desktop license."
@@ -845,7 +845,7 @@
           const portalOk = data.customer_portal_available !== false;
           billingPortalBtn.disabled = !portalOk;
           if (!portalOk) {
-            billingPortalBtn.title = "One-time purchase — contact support@likulabs.cloud for receipts or refunds.";
+            billingPortalBtn.title = "One-time purchase — contact support@likulabs.com for receipts or refunds.";
           }
         }
 

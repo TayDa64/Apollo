@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LikuLabs — Independent Creative Software</title>
+  <meta name="description" content="LikuLabs builds quiet, local-first creative software — including Apollo (the agentic neural DAW for Windows), Showoff, and CivicBrief." />
+  <meta name="theme-color" content="#F3F6FB" />
+  <link rel="icon" type="image/svg+xml" href="assets/likulabs-mark.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-stage">Skip to application stage</a>
+
+  <!-- SVG Color-Vision Simulation Matrices (Machado et al.) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <filter id="cvd-protanopia">
+        <feColorMatrix type="matrix" values="
+          0.152286 1.052583 -0.204868 0 0
+          0.114503 0.786281  0.099216 0 0
+         -0.003882 -0.048116 1.051998 0 0
+          0 0 0 1 0" />
+      </filter>
+      <filter id="cvd-deuteranopia">
+        <feColorMatrix type="matrix" values="
+          0.367322 0.860646 -0.227968 0 0
+          0.280085 0.672501  0.047413 0 0
+         -0.011820 0.042940  0.968881 0 0
+          0 0 0 1 0" />
+      </filter>
+      <filter id="cvd-tritanopia">
+        <feColorMatrix type="matrix" values="
+          1.255528 -0.076749 -0.178779 0 0
+         -0.078411  0.930809  0.147602 0 0
+          0.004733  0.691367  0.303900 0 0
+          0 0 0 1 0" />
+      </filter>
+    </defs>
+  </svg>
+
+  <div
+    id="likulabs-shell"
+    class="hub-shell"
+    data-app="studio"
+    data-theme-pref="pastel"
+    data-resolved-theme="pastel"
+    data-immersion="window"
+    data-reduced-transparency="false"
+    data-reduced-motion="false"
+  >
+    <!-- Calm ambient pastel light field -->
+    <canvas id="ambient-canvas" aria-hidden="true"></canvas>
+
+    <!-- Floating Top Liquid Glass Navigation Layer -->
+    <header class="hub-header">
+      <div class="hub-header-inner">
+        <!-- Leading LikuLabs Pill + Chevron Menu -->
+        <div class="brand-menu-anchor">
+          <button
+            type="button"
+            id="brand-menu-btn"
+            class="liquid-glass brand-pill"
+            aria-expanded="false"
+            aria-controls="brand-dropdown"
+            aria-haspopup="true"
+          >
+            <span class="brand-emblem" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="3" width="7.5" height="7.5" rx="2.2" fill="currentColor" />
+                <rect x="13.5" y="3" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.72" />
+                <rect x="3" y="13.5" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.72" />
+                <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.44" />
+              </svg>
+            </span>
+            <span class="brand-text">
+              <span class="brand-title">LikuLabs</span>
+              <span class="brand-subtitle" id="top-context-label">Independent Creative Software</span>
+            </span>
+            <svg id="brand-chevron" class="brand-chevron" width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <!-- Always-accessible Exit Immersion button (visible only while Immersive is active) -->
+          <button
+            type="button"
+            id="btn-exit-immersive"
+            class="liquid-glass exit-immersive-btn"
+            hidden
+            aria-label="Exit immersive stage"
+          >
+            <span aria-hidden="true">&#8690;</span>
+            <span>Exit Immersive (Esc)</span>
+          </button>
+
+          <!-- LikuLabs Chevron Dropdown: Settings, Login, About Us -->
+          <div
+            id="brand-dropdown"
+            class="brand-dropdown"
+            hidden
+            role="dialog"
+            aria-label="LikuLabs Studio Menu"
+          >
+            <div class="menu-nav-list" role="menu">
+              <button type="button" data-menu-panel="settings" class="menu-nav-btn is-active" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M10 3V5M10 15V17M3 10H5M15 10H17M5.05 5.05L6.46 6.46M13.54 13.54L14.95 14.95M14.95 5.05L13.54 6.46M6.46 13.54L5.05 14.95" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  </svg>
+                  <span>Settings</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-settings-badge">Pastel &middot; Window</span>
+              </button>
+
+              <button type="button" data-menu-panel="login" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="10" cy="6.8" r="3.2" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M4.2 16.2C5.2 13.6 7.3 12.2 10 12.2C12.7 12.2 14.8 13.6 15.8 16.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                  </svg>
+                  <span>Login</span>
+                </span>
+                <span class="menu-nav-meta">Account &amp; Billing</span>
+              </button>
+
+              <button type="button" data-menu-panel="about" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M10 9V13.8M10 6.5H10.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                  </svg>
+                  <span>About Us</span>
+                </span>
+                <span class="menu-nav-meta">LikuLabs Studio</span>
+              </button>
+            </div>
+
+            <!-- Settings Panel -->
+            <div id="panel-settings" class="menu-panel">
+              <div class="setting-group">
+                <p class="setting-label">Appearance</p>
+                <div class="segmented-control segmented-4" role="radiogroup" aria-label="Appearance mode">
+                  <button type="button" data-theme-choice="pastel" class="seg-btn is-active" aria-checked="true" role="radio">Pastel</button>
+                  <button type="button" data-theme-choice="light" class="seg-btn" aria-checked="false" role="radio">Light</button>
+                  <button type="button" data-theme-choice="dark" class="seg-btn" aria-checked="false" role="radio">Dark</button>
+                  <button type="button" data-theme-choice="system" class="seg-btn" aria-checked="false" role="radio">System</button>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-header">
+                  <p class="setting-label">Display Stage</p>
+                  <span class="setting-hint">Esc exits immersive</span>
+                </div>
+                <div class="segmented-control segmented-2" role="group" aria-label="Display stage mode">
+                  <button type="button" id="btn-mode-window" class="seg-btn is-active" aria-pressed="true">Window</button>
+                  <button type="button" id="btn-mode-immersive" class="seg-btn" aria-pressed="false">Immersive</button>
+                </div>
+              </div>
+
+              <div class="vision-section">
+                <p class="setting-label">Vision</p>
+                <div class="vision-grid" role="radiogroup" aria-label="Color vision preview">
+                  <button type="button" data-cvd-choice="normal" class="cvd-btn is-active" aria-checked="true" role="radio">Normal</button>
+                  <button type="button" data-cvd-choice="deuteranopia" class="cvd-btn" aria-checked="false" role="radio">Deuteranopia</button>
+                  <button type="button" data-cvd-choice="protanopia" class="cvd-btn" aria-checked="false" role="radio">Protanopia</button>
+                  <button type="button" data-cvd-choice="tritanopia" class="cvd-btn" aria-checked="false" role="radio">Tritanopia</button>
+                </div>
+
+                <label class="toggle-row">
+                  <span>Reduced Transparency</span>
+                  <input type="checkbox" id="toggle-reduced-transparency" />
+                </label>
+                <label class="toggle-row">
+                  <span>Reduced Motion</span>
+                  <input type="checkbox" id="toggle-reduced-motion" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Login Panel -->
+            <div id="panel-login" class="menu-panel" hidden>
+              <div class="setting-group">
+                <p class="setting-label">LikuLabs Account</p>
+                <p class="menu-copy">
+                  Unified LikuLabs sign-in is on the roadmap. Existing Apollo Pro and Founder members can access licenses and Stripe billing immediately.
+                </p>
+              </div>
+              <div class="stack-sm">
+                <a href="https://apollo.likulabs.com/success.html" class="btn btn-primary btn-sm btn-block">
+                  Apollo License &amp; Billing Portal
+                </a>
+                <a href="mailto:support@likulabs.com?subject=LikuLabs%20Account%20Access" class="btn btn-secondary btn-sm btn-block">
+                  Contact Support
+                </a>
+              </div>
+            </div>
+
+            <!-- About Us Panel -->
+            <div id="panel-about" class="menu-panel" hidden>
+              <div class="setting-group">
+                <p class="setting-label">About LikuLabs</p>
+                <p class="menu-copy">
+                  LikuLabs is an independent software studio crafting calm, local-first, accessible applications spanning music production, hands-free presenting, and clear civic insight.
+                </p>
+              </div>
+              <div class="menu-info-box">
+                <div class="menu-info-row">
+                  <span class="menu-info-key">Support</span>
+                  <a class="menu-info-val" href="mailto:support@likulabs.com">support@likulabs.com</a>
+                </div>
+                <div class="menu-info-row">
+                  <span class="menu-info-key">YouTube</span>
+                  <a class="menu-info-val" href="https://www.youtube.com/@likulabs" target="_blank" rel="noopener noreferrer">@likulabs</a>
+                </div>
+                <div class="menu-info-row">
+                  <span class="menu-info-key">X</span>
+                  <a class="menu-info-val" href="https://x.com/likulabs" target="_blank" rel="noopener noreferrer">@likulabs</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Top Floating Liquid Glass Application Switcher (Overflow-Aware Infinite Carousel) -->
+        <nav class="dock-nav" aria-label="LikuLabs Application Switcher">
+          <div id="dock-carousel" class="dock-carousel" data-overflow="false">
+            <button
+              type="button"
+              id="dock-prev-btn"
+              class="liquid-glass dock-arrow"
+              aria-label="Previous application"
+            >
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M12.25 5.5L7.75 10L12.25 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+
+            <div class="liquid-glass dock-viewport">
+              <div
+                id="liquid-dock"
+                class="liquid-dock"
+                role="tablist"
+                aria-label="Slide or click to switch LikuLabs applications"
+              >
+                <div id="liquid-lens" class="liquid-lens" aria-hidden="true"></div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              id="dock-next-btn"
+              class="liquid-glass dock-arrow"
+              aria-label="Next application"
+            >
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M7.75 5.5L12.25 10L7.75 14.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <!-- Main Centered Spatial Stage -->
+    <main id="main-stage" class="hub-main">
+      <div class="stage-wrap">
+        <p id="dock-hint" class="dock-hint">
+          Slide, drag, or click the Liquid Glass switcher above &mdash; or press <span class="mono">&larr;</span> <span class="mono">&rarr;</span> &mdash; to step into each application
+        </p>
+
+        <section id="spatial-window" class="spatial-window" aria-live="polite">
+          <div id="stage-content" class="stage-content">
+            <!-- Progressive enhancement fallback for no-JS environments -->
+            <div class="hero-header">
+              <div class="hero-copy">
+                <div class="hero-meta-row">
+                  <span class="app-pill">&#9670; Studio Hub</span>
+                  <span class="hero-domain">likulabs.com</span>
+                </div>
+                <h1 class="hero-title">Quiet, human-centered software across creative worlds.</h1>
+                <p class="hero-body">
+                  LikuLabs builds focused, craft-driven applications including Apollo (the agentic neural DAW for Windows), Showoff, and CivicBrief.
+                </p>
+              </div>
+              <div class="hero-actions">
+                <a class="btn btn-primary" href="https://apollo.likulabs.com">Visit Apollo &rarr;</a>
+                <a class="btn btn-secondary" href="mailto:support@likulabs.com">Contact LikuLabs</a>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <footer class="hub-footer">
+          <div class="footer-group">
+            <span class="footer-brand">LikuLabs</span>
+            <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+          </div>
+          <div class="footer-group">
+            <a href="mailto:support@likulabs.com">support@likulabs.com</a>
+            <a href="https://www.youtube.com/@likulabs" target="_blank" rel="noopener noreferrer">YouTube @likulabs</a>
+            <a href="https://x.com/likulabs" target="_blank" rel="noopener noreferrer">X @likulabs</a>
+            <a href="https://apollo.likulabs.com/terms.html">Terms</a>
+            <a href="https://apollo.likulabs.com/privacy.html">Privacy</a>
+            <a href="https://apollo.likulabs.com/refunds.html">Refunds</a>
+          </div>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

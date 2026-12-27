@@ -103,7 +103,9 @@ def test_apollo_core_iss_branding_and_setup_invariants() -> None:
     assert '#define AppVersion "1.0.0"' in text
     assert '#define AppName "Apollo"' in text
     assert '#define AppPublisher "LikuLabs"' in text
-    assert '#define AppPublisherURL "https://likulabs-apollo.pages.dev"' in text
+    assert '#define AppPublisherURL "https://likulabs.com"' in text
+    assert '#define AppSupportURL "https://apollo.likulabs.com/support.html"' in text
+    assert '#define AppUpdatesURL "https://apollo.likulabs.com/#download"' in text
     assert 'dist\\staging\\apollo-core' in text
     assert 'dist\\release' in text
 

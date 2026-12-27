@@ -414,7 +414,7 @@ export async function activateLicense(
   env: WorkerEnv,
   input: { license_key?: unknown; machine_id?: unknown; app_version?: unknown },
   nowEpochSec: number = Math.floor(Date.now() / 1000),
-): Promise<ServiceResult> {
+): Promise<ServiceResult<Record<string, unknown> | EntitlementResponseBody>> {
   if (typeof input.license_key !== "string" || !isValidLicenseKeyFormat(input.license_key)) {
     return {
       status: 400,
@@ -523,7 +523,7 @@ export async function verifyLicense(
   env: WorkerEnv,
   input: { license_key?: unknown; machine_id?: unknown; app_version?: unknown },
   nowEpochSec: number = Math.floor(Date.now() / 1000),
-): Promise<ServiceResult> {
+): Promise<ServiceResult<Record<string, unknown> | EntitlementResponseBody>> {
   if (typeof input.license_key !== "string" || !isValidLicenseKeyFormat(input.license_key)) {
     return {
       status: 400,
@@ -900,6 +900,7 @@ export function buildDefaultSponsorFeed(): SponsorFeedV1 {
       "likulabs-apollo.pages.dev",
       "apollo.likulabs.cloud",
       "apollo.likulabs.com",
+      "likulabs.com",
       "pluginboutique.com",
       "splice.com",
       "sweetwater.com",
@@ -914,10 +915,10 @@ export function buildDefaultSponsorFeed(): SponsorFeedV1 {
         creative_type: "native_card",
         sponsor_name: "Apollo Pro",
         headline: "Go Ad-Free + Unlock Offline Gemma 4 & ACE-Step Models",
-        body: "Upgrade to Apollo Pro ($9/mo, $79/yr) or Founder's Holiday Lifetime ($99) for zero sponsor cards, 8.3 GB offline models, and 3-PC licensing.",
+        body: "Upgrade to Apollo Pro ($9/mo, $79/yr) or Founder's Holiday Lifetime ($99) for zero sponsor cards, 12.7 GB offline models, and 3-PC licensing.",
         cta_label: "View Apollo Pro ->",
         click_url:
-          "https://likulabs-apollo.pages.dev/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_apollo_pro_holiday#pricing",
+          "https://apollo.likulabs.com/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_apollo_pro_holiday#pricing",
         disclosure_label: "Apollo Studio",
         min_view_ms: 1000,
         rotation_seconds: 30,
@@ -933,7 +934,7 @@ export function buildDefaultSponsorFeed(): SponsorFeedV1 {
         body: "Join the Apollo Studio ($24/mo) waitlist for Ad-Free Pro plus pooled monthly routing across OpenAI, Anthropic, xAI, and Google.",
         cta_label: "Join Waitlist ->",
         click_url:
-          "https://likulabs-apollo.pages.dev/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_apollo_studio_waitlist#pricing",
+          "https://apollo.likulabs.com/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_apollo_studio_waitlist#pricing",
         disclosure_label: "Apollo Studio",
         min_view_ms: 1000,
         rotation_seconds: 30,

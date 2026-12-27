@@ -207,6 +207,8 @@ test("G23B-01.1: GET /health and strict CORS middleware", async () => {
   for (const origin of [
     "https://apollo.likulabs.cloud",
     "https://apollo.likulabs.com",
+    "https://likulabs.com",
+    "https://www.likulabs.com",
     "http://localhost:5173",
     "http://127.0.0.1:8787",
   ]) {
@@ -1073,7 +1075,7 @@ test("G23B-01.9: wrangler.jsonc locks exact Cloudflare/Stripe resource IDs with 
   assert.equal(cfg.vars.SITE_ORIGIN, "https://apollo.likulabs.com");
   assert.equal(
     cfg.vars.ALLOWED_ORIGINS,
-    "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud,https://apollo.likulabs.com",
+    "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud,https://apollo.likulabs.com,https://likulabs.com,https://www.likulabs.com",
   );
   assert.equal(cfg.vars.ENVIRONMENT, "production");
   assert.equal(cfg.vars.STRIPE_PRODUCT_ID, "prod_VqwLghwO6BIqIe");

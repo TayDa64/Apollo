@@ -22,9 +22,9 @@
 
 #define AppName "Apollo"
 #define AppPublisher "LikuLabs"
-#define AppPublisherURL "https://likulabs-apollo.pages.dev"
-#define AppSupportURL "https://likulabs-apollo.pages.dev/support.html"
-#define AppUpdatesURL "https://likulabs-apollo.pages.dev/#download"
+#define AppPublisherURL "https://likulabs.com"
+#define AppSupportURL "https://apollo.likulabs.com/support.html"
+#define AppUpdatesURL "https://apollo.likulabs.com/#download"
 #define AppExeName "Apollo.exe"
 #define AppAssocName "Apollo Project File"
 #define AppAssocExt ".apollo"

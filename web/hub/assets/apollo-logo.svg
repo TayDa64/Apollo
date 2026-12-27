@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Apollo 3x3 Equalizer Mark">
+  <title>Apollo by LikuLabs</title>
+  <defs>
+    <linearGradient id="apolloLedSheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <g id="row-emerald">
+    <rect x="5.12" y="24.96" width="31.80" height="16.14" rx="4.84" fill="#22D366" stroke="#0C6630" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="6.91" y="26.75" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+    <rect x="48.10" y="24.96" width="31.80" height="16.14" rx="4.84" fill="#22D366" stroke="#0C6630" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="49.89" y="26.75" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+    <rect x="91.08" y="24.96" width="31.80" height="16.14" rx="4.84" fill="#22D366" stroke="#0C6630" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="92.87" y="26.75" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+  </g>
+  <g id="row-amber">
+    <rect x="5.12" y="55.93" width="31.80" height="16.14" rx="4.84" fill="#FACC15" stroke="#8A5C00" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="6.91" y="57.72" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+    <rect x="48.10" y="55.93" width="31.80" height="16.14" rx="4.84" fill="#FACC15" stroke="#8A5C00" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="49.89" y="57.72" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+    <rect x="91.08" y="55.93" width="31.80" height="16.14" rx="4.84" fill="#FACC15" stroke="#8A5C00" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="92.87" y="57.72" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+  </g>
+  <g id="row-coral">
+    <rect x="5.12" y="86.90" width="31.80" height="16.14" rx="4.84" fill="#F43F4E" stroke="#8B1320" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="6.91" y="88.69" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+    <rect x="48.10" y="86.90" width="31.80" height="16.14" rx="4.84" fill="#F43F4E" stroke="#8B1320" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="49.89" y="88.69" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+    <rect x="91.08" y="86.90" width="31.80" height="16.14" rx="4.84" fill="#F43F4E" stroke="#8B1320" stroke-width="3.58" stroke-linejoin="round" />
+    <rect x="92.87" y="88.69" width="28.22" height="6.03" rx="3.05" fill="url(#apolloLedSheen)" />
+  </g>
+</svg>

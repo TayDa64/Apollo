@@ -143,3 +143,7 @@ tools/fluidsynth/
 
 # Azure Artifact Signing local metadata (only the .example.json is committed)
 packaging/azure_signing_metadata.json
+
+# Node.js / Wrangler local tooling
+node_modules/
+.wrangler/

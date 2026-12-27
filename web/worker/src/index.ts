@@ -36,6 +36,8 @@ const DEFAULT_ALLOWED_ORIGINS = [
   "https://likulabs-apollo.pages.dev",
   "https://apollo.likulabs.cloud",
   "https://apollo.likulabs.com",
+  "https://likulabs.com",
+  "https://www.likulabs.com",
 ];
 
 const LOCALHOST_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(?::(\d{1,5}))?$/;
@@ -56,6 +58,8 @@ export interface ParsedByteRange {
  *   - https://likulabs-apollo.pages.dev
  *   - https://apollo.likulabs.cloud
  *   - https://apollo.likulabs.com
+ *   - https://likulabs.com
+ *   - https://www.likulabs.com
  *   - env.SITE_ORIGIN / env.ALLOWED_ORIGINS
  *   - http://localhost[:port] and http://127.0.0.1[:port]
  */
@@ -135,8 +139,8 @@ function jsonResponse(
   return new Response(JSON.stringify(body), { status, headers });
 }
 
-function serviceResultResponse(
-  result: ServiceResult,
+function serviceResultResponse<T>(
+  result: ServiceResult<T>,
   allowedOrigin: string | null,
 ): Response {
   return jsonResponse(result.body, result.status, allowedOrigin);
