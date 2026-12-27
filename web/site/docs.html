@@ -3,40 +3,49 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Documentation &amp; Studio Tutorials — Apollo by LikuLabs</title>
-  <meta name="description" content="Official Apollo by LikuLabs user guide and visual step-by-step tutorials: Windows installation, SHA-256 verification, Apollo Pro activation, 12.7 GB Offline AI Model Pack, Arrange &amp; Mixer, Piano Roll, ACE-Step Neural Stems, 16-Pad Stem Chopper, Synth &amp; FX Rack, Auto-Updater, and verified keyboard shortcuts." />
+  <title>Documentation, Tutorials &amp; FAQ — Apollo by LikuLabs</title>
+  <meta name="description" content="Official Apollo by LikuLabs documentation, visual step-by-step studio tutorials, keyboard shortcuts, and Frequently Asked Questions." />
   <meta name="theme-color" content="#EDF5F2" />
   <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
-  <link rel="stylesheet" href="styles.css" />
-  <link rel="stylesheet" href="docs.css" />
+  <link rel="stylesheet" href="styles.css?v=20261227d" />
+  <link rel="stylesheet" href="docs.css?v=20261227d" />
 </head>
 <body>
   <header class="site-header">
     <div class="container nav-bar">
-      <a class="brand-link" href="index.html" aria-label="Apollo by LikuLabs Home">
-        <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="34" height="34" />
-        <span class="brand-wordmark">
-          <span class="brand-name">Apollo</span>
-          <span class="brand-sub">by LikuLabs</span>
-        </span>
-      </a>
+      <div class="apollo-page-anchor">
+        <button type="button" class="apollo-chevron-btn" data-apollo-page-toggle aria-expanded="false" aria-controls="apollo-page-menu">
+          <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="30" height="30" style="width:30px;height:30px;" />
+          <span class="brand-wordmark">
+            <span class="brand-name" style="font-size:0.95rem;">Apollo</span>
+            <span class="brand-sub">Docs &amp; FAQ</span>
+          </span>
+          <span class="apollo-chevron-caret" aria-hidden="true">&#9662;</span>
+        </button>
 
-      <nav aria-label="Primary Navigation">
-        <ul class="nav-links" data-nav-links>
-          <li><a href="index.html#features">Features</a></li>
-          <li><a href="index.html#pricing">Bundles &amp; Pricing</a></li>
-          <li><a href="index.html#requirements">Requirements</a></li>
-          <li><a href="index.html#download">Downloads</a></li>
-          <li><a href="docs.html" aria-current="page">Docs</a></li>
-          <li><a href="support.html">Support</a></li>
-        </ul>
-      </nav>
+        <nav id="apollo-page-menu" class="apollo-page-menu" data-apollo-page-menu hidden aria-label="Primary Navigation">
+          <a class="apollo-page-link" href="index.html">
+            <strong>Studio DAW</strong>
+            <span>Features, Bundles &amp; Pricing, Requirements &amp; Downloads</span>
+          </a>
+          <a class="apollo-page-link" href="radio.html">
+            <strong>Radio &amp; Charts</strong>
+            <span>Live genre stations, community voting &amp; creator uploads</span>
+          </a>
+          <a class="apollo-page-link" href="docs.html" aria-current="page">
+            <strong>Docs &amp; FAQ</strong>
+            <span>8-chapter visual guide, keyboard shortcuts &amp; FAQ</span>
+          </a>
+          <a class="apollo-page-link" href="support.html">
+            <strong>Support &amp; Billing</strong>
+            <span>License help, Stripe portal &amp; direct support</span>
+          </a>
+        </nav>
+      </div>
 
       <div class="nav-actions">
+        <a class="btn btn-secondary btn-sm" href="#faq">Jump to FAQ</a>
         <a class="btn btn-primary btn-sm" href="https://api.likulabs.com/v1/downloads/core" data-core-download>Download Core Free</a>
-        <button class="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" data-nav-toggle>
-          <span aria-hidden="true">&#9776;</span>
-        </button>
       </div>
     </div>
   </header>
@@ -96,7 +105,7 @@
       <div class="container">
         <!-- Mobile / Tablet Collapsible TOC -->
         <details class="docs-mobile-toc" data-mobile-toc>
-          <summary>Jump to Chapter (01 &ndash; 08)</summary>
+          <summary>Jump to Chapter (01 &ndash; 09 &amp; FAQ)</summary>
           <ol class="docs-toc-list">
             <li><a class="docs-toc-link" href="#quickstart"><span class="docs-toc-num">01</span>Quick Start &amp; Installation</a></li>
             <li><a class="docs-toc-link" href="#activation-models"><span class="docs-toc-num">02</span>Pro Activation &amp; Model Pack</a></li>
@@ -106,6 +115,7 @@
             <li><a class="docs-toc-link" href="#tutorial-synth-fx"><span class="docs-toc-num">06</span>Tutorial 4: Synth Suite &amp; FX Rack</a></li>
             <li><a class="docs-toc-link" href="#auto-updater"><span class="docs-toc-num">07</span>SHA-256 Auto-Updater &amp; Upgrades</a></li>
             <li><a class="docs-toc-link" href="#shortcuts-export"><span class="docs-toc-num">08</span>Exporting, Shortcuts &amp; Support</a></li>
+            <li><a class="docs-toc-link" href="#faq"><span class="docs-toc-num">09</span>Frequently Asked Questions</a></li>
           </ol>
         </details>
 
@@ -115,7 +125,7 @@
             <nav class="docs-toc-card" aria-label="Chapters">
               <div class="docs-toc-heading">
                 <span>Chapters</span>
-                <span>01&ndash;08</span>
+                <span>01&ndash;09</span>
               </div>
               <ol class="docs-toc-list" data-docs-toc>
                 <li><a class="docs-toc-link is-active" href="#quickstart" data-toc-link="quickstart"><span class="docs-toc-num">01</span>Quick Start &amp; Installation</a></li>
@@ -126,6 +136,7 @@
                 <li><a class="docs-toc-link" href="#tutorial-synth-fx" data-toc-link="tutorial-synth-fx"><span class="docs-toc-num">06</span>Tutorial 4: Synth Suite &amp; FX Rack</a></li>
                 <li><a class="docs-toc-link" href="#auto-updater" data-toc-link="auto-updater"><span class="docs-toc-num">07</span>SHA-256 Auto-Updater &amp; Upgrades</a></li>
                 <li><a class="docs-toc-link" href="#shortcuts-export" data-toc-link="shortcuts-export"><span class="docs-toc-num">08</span>Exporting, Shortcuts &amp; Support</a></li>
+                <li><a class="docs-toc-link" href="#faq" data-toc-link="faq"><span class="docs-toc-num">09</span>Frequently Asked Questions</a></li>
               </ol>
             </nav>
 
@@ -1375,6 +1386,110 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
               </div>
             </section>
 
+            <!-- ============================================================
+                 CHAPTER 9: FREQUENTLY ASKED QUESTIONS (#faq)
+                 ============================================================ -->
+            <section class="docs-chapter" id="faq">
+              <header class="chapter-header">
+                <div class="chapter-eyebrow">
+                  <span class="chapter-num">Chapter 09</span>
+                  <span class="pill">Frequently Asked Questions</span>
+                </div>
+                <h2>Everything You Need to Know Before Installing</h2>
+                <p class="chapter-summary">
+                  Clear answers on licensing, bundle sizes, SHA-256 auto-updates, offline studio mode, hardware specs, ownership, and refunds.
+                </p>
+              </header>
+
+              <div class="faq-grid">
+                <details class="faq-item" open>
+                  <summary>What is the difference between Core, Pro, and Founder&rsquo;s Holiday Lifetime?</summary>
+                  <div class="faq-answer">
+                    <strong>Apollo Core ($0)</strong> is the complete 162 MB DAW with local, ACP, and BYOK support plus
+                    non-intrusive music-creator sponsor cards during generation waits. <strong>Apollo Pro ($9/mo or $79/yr)</strong>
+                    removes all sponsors and unlocks the ~12.7 GB Bundle 2 Offline AI Model Pack across 3 PCs.
+                    <strong>Founder&rsquo;s Holiday Pro Lifetime ($99 one-time)</strong> grants permanent v1 Pro Desktop,
+                    Local Models, and Ad-Free status forever (and excludes pooled cloud API credits).
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>How does the In-App Auto-Updater work?</summary>
+                  <div class="faq-answer">
+                    Apollo includes a built-in <strong>In-App Auto-Updater (SHA-256 Verified)</strong> inside
+                    <strong>Settings</strong>. It checks our live <code>/v1/manifest</code> feed, downloads verified updates
+                    directly from LikuLabs, validates every installer&rsquo;s <strong>SHA-256 checksum automatically</strong>
+                    before running it, and upgrades in-place while preserving all projects, MIDI, presets, license activation,
+                    and local models &mdash; no manual re-downloads required.
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>Does Apollo work offline on planes or in air-gapped studios?</summary>
+                  <div class="faq-answer">
+                    Yes. Once activated, Apollo stores a cryptographically signed <strong>30-day offline grace token</strong>
+                    locally on your machine. When online, Apollo refreshes that 30-day window automatically in the background
+                    so your studio sessions are never interrupted.
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>Can I move my license to a new Windows PC?</summary>
+                  <div class="faq-answer">
+                    Yes. Every Pro and Founder&rsquo;s license supports up to <strong>3 Windows PCs</strong> simultaneously.
+                    Open <em>Agent Settings &rarr; Commercial Plan &amp; License</em> and click <strong>Deactivate PC</strong>
+                    to release a seat immediately before activating on another machine.
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>Do I need a dedicated GPU to run Apollo?</summary>
+                  <div class="faq-answer">
+                    No for Bundle 1. Apollo Core (162 MB download, 8 GB RAM min / 16 GB rec.) runs smoothly on integrated or
+                    discrete graphics with ACP CLI or BYOK Producer Agent support. For Bundle 2&rsquo;s local
+                    <strong>ACE-Step v1</strong> neural stem synthesis and <strong>Gemma 4</strong> weights (~12.7 GB), we
+                    recommend an <strong>NVIDIA RTX GPU with 8 GB VRAM minimum</strong> (<strong>RTX 3080 with 10&ndash;12+ GB VRAM
+                    recommended</strong>, CUDA 12.x drivers) and 16&ndash;32 GB RAM. See full
+                    <a href="index.html#requirements">System Requirements</a>.
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>Who owns the beats, MIDI, and audio stems I create?</summary>
+                  <div class="faq-answer">
+                    You do &mdash; 100%. LikuLabs claims zero copyright or royalties over any MIDI, WAV audio, stems, or sample pad projects you produce in Apollo Core, Pro, Founder&rsquo;s Lifetime, or Studio.
+                  </div>
+                </details>
+
+                <details class="faq-item" id="faq-hardware-compatibility">
+                  <summary>Which pad controllers and hardware does Apollo work with?</summary>
+                  <div class="faq-answer">
+                    Apollo works with standard 4x4 USB MIDI pad controllers (including Akai MPC-style hardware layouts) and <code>.xpm</code> expansion kits. All third-party trademarks belong to their respective owners; LikuLabs is not affiliated with, sponsored by, or endorsed by inMusic Brands, Inc. or Akai Professional.
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>How much disk space do I need for Apollo Core vs. the Offline Model Pack?</summary>
+                  <div class="faq-answer">
+                    <strong>Apollo Core (Bundle 1)</strong> is a <strong>162 MB</strong> download and requires
+                    <strong>350 MB</strong> installed disk space. The optional <strong>Bundle 2 Offline AI Model Pack</strong>
+                    is an additional <strong>12.7 GB</strong> resumable CDN download (<code>ace-step-v1</code> 7.9 GB +
+                    <code>Gemma 4</code> 5.1 GB) with <strong>20 GB SSD</strong> free space recommended.
+                  </div>
+                </details>
+
+                <details class="faq-item">
+                  <summary>What is your refund policy?</summary>
+                  <div class="faq-answer">
+                    Every Apollo Pro subscription and Founder&rsquo;s Holiday Lifetime purchase is backed by a straightforward
+                    <strong>14-day refund guarantee</strong>. Email
+                    <a href="mailto:support@likulabs.com">support@likulabs.com</a> within 14 days of purchase and we will
+                    refund you promptly. See our full <a href="refunds.html">Refund Policy</a>.
+                  </div>
+                </details>
+              </div>
+            </section>
+
           </div>
         </div>
       </div>
@@ -1387,7 +1502,8 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
         <span>&copy; 2026 LikuLabs. All rights reserved.</span>
         <span style="display: flex; flex-wrap: wrap; gap: 16px;">
           <a href="index.html">Home</a>
-          <a href="docs.html" aria-current="page">Docs</a>
+          <a href="radio.html">Radio</a>
+          <a href="docs.html" aria-current="page">Docs &amp; FAQ</a>
           <a href="support.html">Support</a>
           <a href="terms.html">Terms</a>
           <a href="privacy.html">Privacy</a>
@@ -1423,8 +1539,8 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
     </div>
   </div>
 
-  <script src="auth.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="auth.js?v=20261227d" defer></script>
+  <script src="app.js?v=20261227e" defer></script>
   <script>
     (function () {
       "use strict";

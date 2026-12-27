@@ -7,34 +7,43 @@
   <meta name="description" content="How LikuLabs handles privacy, local-first audio projects, minimal license telemetry, Stripe payments, and waitlist signups for Apollo." />
   <meta name="theme-color" content="#EDF5F2" />
   <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=20261227d" />
 </head>
 <body>
   <header class="site-header">
     <div class="container nav-bar">
-      <a class="brand-link" href="index.html" aria-label="Apollo by LikuLabs Home">
-        <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="34" height="34" />
-        <span class="brand-wordmark">
-          <span class="brand-name">Apollo</span>
-          <span class="brand-sub">by LikuLabs</span>
-        </span>
-      </a>
+      <div class="apollo-page-anchor">
+        <button type="button" class="apollo-chevron-btn" data-apollo-page-toggle aria-expanded="false" aria-controls="apollo-page-menu">
+          <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="30" height="30" style="width:30px;height:30px;" />
+          <span class="brand-wordmark">
+            <span class="brand-name" style="font-size:0.95rem;">Apollo</span>
+            <span class="brand-sub">Privacy Policy</span>
+          </span>
+          <span class="apollo-chevron-caret" aria-hidden="true">&#9662;</span>
+        </button>
 
-      <nav aria-label="Primary Navigation">
-        <ul class="nav-links" data-nav-links>
-          <li><a href="index.html#features">Features</a></li>
-          <li><a href="index.html#pricing">Bundles &amp; Pricing</a></li>
-          <li><a href="index.html#faq">FAQ</a></li>
-          <li><a href="docs.html">Docs</a></li>
-          <li><a href="support.html">Support</a></li>
-        </ul>
-      </nav>
+        <nav id="apollo-page-menu" class="apollo-page-menu" data-apollo-page-menu hidden aria-label="Primary Navigation">
+          <a class="apollo-page-link" href="index.html">
+            <strong>Studio DAW</strong>
+            <span>Features, Bundles &amp; Pricing, Requirements &amp; Downloads</span>
+          </a>
+          <a class="apollo-page-link" href="radio.html">
+            <strong>Radio &amp; Charts</strong>
+            <span>Live genre stations, community voting &amp; creator uploads</span>
+          </a>
+          <a class="apollo-page-link" href="docs.html">
+            <strong>Docs &amp; FAQ</strong>
+            <span>8-chapter visual guide, keyboard shortcuts &amp; FAQ</span>
+          </a>
+          <a class="apollo-page-link" href="support.html">
+            <strong>Support &amp; Billing</strong>
+            <span>License help, Stripe portal &amp; direct support</span>
+          </a>
+        </nav>
+      </div>
 
       <div class="nav-actions">
         <a class="btn btn-primary btn-sm" href="index.html#download">Download Core Free</a>
-        <button class="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" data-nav-toggle>
-          <span aria-hidden="true">&#9776;</span>
-        </button>
       </div>
     </div>
   </header>
@@ -155,7 +164,8 @@
         <span>&copy; 2026 LikuLabs. All rights reserved.</span>
         <span style="display: flex; flex-wrap: wrap; gap: 16px;">
           <a href="index.html">Home</a>
-          <a href="docs.html">Docs</a>
+          <a href="radio.html">Radio</a>
+          <a href="docs.html">Docs &amp; FAQ</a>
           <a href="terms.html">Terms</a>
           <a href="refunds.html">14-Day Refunds</a>
           <a href="support.html">Support</a>
@@ -165,7 +175,7 @@
     </div>
   </footer>
 
-  <script src="auth.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="auth.js?v=20261227d" defer></script>
+  <script src="app.js?v=20261227e" defer></script>
 </body>
 </html>

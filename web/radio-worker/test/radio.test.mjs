@@ -127,15 +127,19 @@ test("RADIO-API-03: authenticated listener votes toggle cleanly (1 vote per user
   assert.equal(v2.userVoted, false);
   assert.equal(v2.voteCount, 37);
 
-  // Upload a valid MP3 submission
+  // Upload a valid MP3 submission with optional PNG cover art & DAW notes
   const mp3Bytes = new Uint8Array(2048);
   mp3Bytes.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 0);
+  const pngBytes = new Uint8Array(64);
+  pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
   const fd = new FormData();
   fd.append("title", "Sunset Rhodes Sketch");
   fd.append("channelSlug", "neo-soul");
   fd.append("bpm", "86");
   fd.append("musicalKey", "Eb Major");
+  fd.append("notes", "Rhodes Mk1 + 16-pad vinyl kit in Apollo Live Mix");
   fd.append("audio", new File([mp3Bytes], "sunset.mp3", { type: "audio/mpeg" }));
+  fd.append("cover", new File([pngBytes], "cover.png", { type: "image/png" }));
 
   const upRes = await worker.fetch(
     new Request("https://radio-api.likulabs.com/v1/tracks", { method: "POST", headers: cookie, body: fd }),
@@ -144,6 +148,11 @@ test("RADIO-API-03: authenticated listener votes toggle cleanly (1 vote per user
   assert.equal(upRes.status, 201);
   const up = await upRes.json();
   assert.equal(up.title, "Sunset Rhodes Sketch");
+  assert.equal(up.hasCover, true);
+
+  const covRes = await worker.fetch(new Request(`https://radio-api.likulabs.com/v1/cover/${up.id}`), env);
+  assert.equal(covRes.status, 200);
+  assert.equal(covRes.headers.get("Content-Type"), "image/png");
 
   const delRes = await worker.fetch(
     new Request(`https://radio-api.likulabs.com/v1/tracks/${up.id}`, { method: "DELETE", headers: cookie }),

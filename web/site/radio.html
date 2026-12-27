@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Apollo Radio &amp; Community Charts — LikuLabs</title>
+  <meta name="description" content="Stream original Apollo creator tracks across live genre channels, vote songs to #1 on the community charts, and submit your own tracks to Apollo Radio by LikuLabs." />
+  <meta name="theme-color" content="#EDF5F2" />
+  <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
+  <link rel="stylesheet" href="styles.css?v=20261227d" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <div class="apollo-page-anchor">
+        <button type="button" class="apollo-chevron-btn" data-apollo-page-toggle aria-expanded="false" aria-controls="apollo-page-menu">
+          <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="30" height="30" style="width:30px;height:30px;" />
+          <span class="brand-wordmark">
+            <span class="brand-name" style="font-size:0.95rem;">Apollo</span>
+            <span class="brand-sub">Radio &amp; Charts</span>
+          </span>
+          <span class="apollo-chevron-caret" aria-hidden="true">&#9662;</span>
+        </button>
+
+        <nav id="apollo-page-menu" class="apollo-page-menu" data-apollo-page-menu hidden aria-label="Primary Navigation">
+          <a class="apollo-page-link" href="index.html">
+            <strong>Studio DAW</strong>
+            <span>Features, Bundles &amp; Pricing, Requirements &amp; Downloads</span>
+          </a>
+          <a class="apollo-page-link" href="radio.html" aria-current="page">
+            <strong>Radio &amp; Charts</strong>
+            <span>Live genre stations, community voting &amp; creator uploads</span>
+          </a>
+          <a class="apollo-page-link" href="docs.html">
+            <strong>Docs &amp; FAQ</strong>
+            <span>8-chapter visual guide, keyboard shortcuts &amp; FAQ</span>
+          </a>
+          <a class="apollo-page-link" href="support.html">
+            <strong>Support &amp; Billing</strong>
+            <span>License help, Stripe portal &amp; direct support</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="nav-actions">
+        <button type="button" id="radio-tune-btn" class="btn btn-primary btn-sm">&#9654; Tune Live</button>
+        <button type="button" id="radio-toggle-submit-btn" class="btn btn-secondary btn-sm" aria-expanded="false">+ Submit Track</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="radio-page-shell">
+    <div class="container">
+      <div class="radio-head">
+        <div>
+          <span class="pill pill-emerald">
+            <span class="led-dot led-emerald" aria-hidden="true"></span>
+            Apollo Radio &middot; Live Community Charts
+          </span>
+          <h1 style="margin:12px 0 8px; font-family:var(--font-display); font-size:clamp(1.85rem,3.4vw,2.65rem); letter-spacing:-0.035em; line-height:1.08;">
+            Stream creator tracks. Vote songs to #1.
+          </h1>
+          <p style="margin:0; color:var(--text-secondary); max-width:62ch;">
+            Tune SiriusXM-style genre stations or vote tracks up the Apple Music-inspired community charts &mdash; powered by Apollo&rsquo;s dedicated D1 chart database and R2 streaming audio.
+          </p>
+        </div>
+      </div>
+
+      <!-- Creator Track + Cover Art Submission Drawer (R2 + D1 via LikuLabs SSO) -->
+      <div id="radio-submit-drawer" class="radio-submit-drawer" hidden>
+        <div class="radio-submit-head">
+          <div>
+            <strong>Submit an Original Track to Apollo Radio</strong>
+            <p style="margin:2px 0 0; font-size:0.82rem; color:var(--text-secondary);">
+              Sign in via LikuLabs &blacktriangledown; to publish your track (MP3, WAV, OGG, or M4A up to 12 MB) plus optional cover art (PNG/JPG/WebP up to 2 MB).
+            </p>
+          </div>
+          <button type="button" id="radio-close-submit-btn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+        <form id="radio-submit-form" class="radio-submit-grid">
+          <label class="radio-field">
+            <span>Track Title</span>
+            <input type="text" name="title" required minlength="2" maxlength="100" placeholder="e.g. Velvet Rhodes Tape" />
+          </label>
+          <label class="radio-field">
+            <span>Radio Channel</span>
+            <select name="channelSlug" id="radio-submit-channel">
+              <option value="neo-soul">Ch. 1 &middot; Neo-Soul &amp; R&amp;B</option>
+              <option value="lofi">Ch. 2 &middot; Lo-Fi &amp; Chillhop</option>
+              <option value="jazz">Ch. 3 &middot; Jazz &amp; Acoustic</option>
+              <option value="cinematic">Ch. 4 &middot; Cinematic &amp; Score</option>
+              <option value="beats">Ch. 5 &middot; Beats &amp; 808</option>
+            </select>
+          </label>
+          <label class="radio-field">
+            <span>BPM</span>
+            <input type="number" name="bpm" value="88" min="40" max="240" />
+          </label>
+          <label class="radio-field">
+            <span>Key</span>
+            <input type="text" name="musicalKey" value="F Minor" maxlength="24" />
+          </label>
+          <label class="radio-field radio-field-wide">
+            <span>Production Notes / DAW Recipe (Optional)</span>
+            <textarea name="notes" rows="2" maxlength="240" placeholder="e.g. FluidR3_GM Rhodes Mk1, 16-Pad chopped drums, warm bus saturation..."></textarea>
+          </label>
+          <label class="radio-field radio-field-half">
+            <span>Audio File (MP3 / WAV / OGG / M4A &middot; max 12 MB)</span>
+            <input type="file" name="audio" accept="audio/mpeg,audio/wav,audio/ogg,audio/mp4,.mp3,.wav,.ogg,.m4a" required />
+          </label>
+          <label class="radio-field radio-field-half">
+            <span>Optional Cover Artwork (PNG / JPG / WebP &middot; max 2 MB)</span>
+            <input type="file" name="cover" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" />
+          </label>
+          <div class="radio-field-wide" style="display:flex; flex-wrap:wrap; align-items:center; gap:12px;">
+            <button type="submit" class="btn btn-primary btn-sm">Publish to Apollo Radio</button>
+            <span id="radio-submit-status" style="font-size:0.82rem; color:var(--text-secondary);" role="status"></span>
+          </div>
+        </form>
+      </div>
+
+      <!-- Featured #1 Community Crown Hero Card (hydrated live by app.js) -->
+      <section id="radio-featured-hero" class="radio-featured-hero" aria-label="Featured #1 Community Track"></section>
+
+      <!-- SiriusXM-style Genre Station Dial -->
+      <div class="radio-section-label">
+        <span>Live Genre Channels</span>
+        <span>Select any station to filter &amp; stream</span>
+      </div>
+      <div id="radio-channels-dial" class="radio-channels-dial" role="tablist" aria-label="Apollo Radio Channels"></div>
+
+      <!-- Apple Music Liquid Glass Segmented Chart Bar -->
+      <div class="radio-toolbar">
+        <div class="radio-seg-control liku-suite-glass" role="tablist" aria-label="Chart ranking view">
+          <button type="button" class="radio-seg-btn is-active" data-radio-tab="trending" role="tab" aria-selected="true">Trending</button>
+          <button type="button" class="radio-seg-btn" data-radio-tab="rising" role="tab" aria-selected="false">Rising</button>
+          <button type="button" class="radio-seg-btn" data-radio-tab="alltime" role="tab" aria-selected="false">All-Time</button>
+        </div>
+        <span id="radio-chart-meta" class="mono" style="font-size:0.78rem; color:var(--text-muted);">Loading live charts&hellip;</span>
+      </div>
+
+      <!-- Detailed Song Chart Cards -->
+      <div id="radio-chart-list" class="radio-chart-list" aria-live="polite"></div>
+    </div>
+  </main>
+
+  <!-- Persistent Floating Liquid Glass Now Playing Bar -->
+  <aside id="radio-mini-player" class="radio-mini-player liku-suite-glass" hidden aria-label="Apollo Radio Now Playing">
+    <div class="radio-mini-art" id="radio-mini-art" aria-hidden="true"></div>
+    <div class="radio-mini-meta">
+      <div class="radio-mini-title" id="radio-mini-title">Apollo Radio</div>
+      <div class="radio-mini-sub" id="radio-mini-sub">Select a channel or chart track</div>
+    </div>
+    <div class="radio-mini-controls">
+      <button type="button" id="radio-mini-prev" class="radio-icon-btn" aria-label="Previous track">&#9198;</button>
+      <button type="button" id="radio-mini-play" class="radio-icon-btn radio-icon-primary" aria-label="Play or pause">&#9654;</button>
+      <button type="button" id="radio-mini-next" class="radio-icon-btn" aria-label="Next track">&#9197;</button>
+    </div>
+    <div class="radio-mini-scrub">
+      <input type="range" id="radio-mini-seek" min="0" max="100" value="0" aria-label="Seek track playback" />
+      <span id="radio-mini-time" class="mono">0:00 / 0:45</span>
+    </div>
+    <button type="button" id="radio-mini-vote" class="radio-vote-pill" aria-label="Vote for playing track">&#9650; 0</button>
+    <button type="button" id="radio-mini-close" class="radio-icon-btn" aria-label="Close mini-player">&times;</button>
+  </aside>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="border-top:none; padding-top:0;">
+        <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+        <span style="display:flex; flex-wrap:wrap; gap:16px;">
+          <a href="index.html">Studio DAW</a>
+          <a href="radio.html" aria-current="page">Radio &amp; Charts</a>
+          <a href="docs.html">Docs &amp; FAQ</a>
+          <a href="support.html">Support</a>
+          <a href="terms.html">Terms</a>
+          <a href="privacy.html">Privacy</a>
+          <a href="refunds.html">14-Day Refunds</a>
+          <a href="mailto:support@likulabs.com">support@likulabs.com</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="auth.js?v=20261227d" defer></script>
+  <script src="app.js?v=20261227e" defer></script>
+</body>
+</html>

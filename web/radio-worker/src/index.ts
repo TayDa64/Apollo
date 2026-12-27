@@ -31,7 +31,25 @@ const ALLOWED_ORIGINS = new Set([
   "https://civicbrief.likulabs.com",
 ]);
 
-const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB cap per creator submission
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB cap per audio submission
+const MAX_COVER_BYTES = 2 * 1024 * 1024; // 2 MB cap per optional cover artwork
+
+function detectImageMime(bytes: Uint8Array): { mime: string; ext: string } | null {
+  if (bytes.length < 12) return null;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { mime: "image/png", ext: "png" };
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: "image/jpeg", ext: "jpg" };
+  }
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return { mime: "image/webp", ext: "webp" };
+  }
+  return null;
+}
 
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("Origin") || "";
@@ -172,7 +190,7 @@ export default {
 
         const baseSelect = `
           SELECT t.id, t.creator_user_id, t.creator_name, t.title, t.bpm, t.musical_key,
-                 t.duration_sec, t.cover_palette, t.vote_count, t.play_count, t.created_at,
+                 t.duration_sec, t.cover_r2_key, t.cover_palette, t.notes, t.vote_count, t.play_count, t.created_at,
                  c.id AS channel_id, c.channel_number, c.slug AS channel_slug, c.name AS channel_name
           FROM tracks t
           JOIN channels c ON c.id = t.channel_id
@@ -206,6 +224,10 @@ export default {
           musicalKey: r.musical_key,
           durationSec: r.duration_sec,
           coverPalette: r.cover_palette,
+          coverUrl: r.cover_r2_key
+            ? `https://radio-api.likulabs.com/v1/cover/${encodeURIComponent(String(r.id))}`
+            : null,
+          notes: String(r.notes || ""),
           voteCount: Number(r.vote_count || 0),
           playCount: Number(r.play_count || 0),
           userVoted: votedIds.has(String(r.id)),
@@ -214,6 +236,27 @@ export default {
         }));
 
         return json({ tab, channel: channelSlug || "all", tracks }, request);
+      }
+
+      /* Serve optional uploaded cover artwork from dedicated R2 bucket */
+      const coverMatch = path.match(/^\/v1\/cover\/([a-z0-9_-]+)$/i);
+      if (coverMatch && (request.method === "GET" || request.method === "HEAD")) {
+        const trackId = coverMatch[1];
+        const track = await env.RADIO_DB.prepare(
+          "SELECT cover_r2_key FROM tracks WHERE id = ? AND status = 'published'"
+        )
+          .bind(trackId)
+          .first<{ cover_r2_key: string | null }>();
+        if (!track || !track.cover_r2_key) return json({ error: "Cover not found." }, request, 404);
+        const obj = await env.COMMUNITY_AUDIO.get(track.cover_r2_key);
+        if (!obj) return json({ error: "Cover object missing." }, request, 404);
+        const headers = new Headers({
+          "Content-Type": obj.httpMetadata?.contentType || "image/png",
+          "Cache-Control": "public, max-age=86400",
+          ...corsHeaders(request),
+        });
+        headers.set("Content-Length", String(obj.size));
+        return new Response(request.method === "HEAD" ? null : obj.body, { status: 200, headers });
       }
 
       /* Stream audio cleanly from dedicated R2 bucket with RFC 9110 Range 206 support */
@@ -340,7 +383,9 @@ export default {
         const channelSlug = String(form.get("channelSlug") || "neo-soul").trim().toLowerCase();
         const bpm = Math.max(40, Math.min(240, Math.round(Number(form.get("bpm") || 90))));
         const musicalKey = String(form.get("musicalKey") || "C Minor").trim().slice(0, 24) || "C Minor";
+        const notes = String(form.get("notes") || "").trim().slice(0, 240);
         const file = form.get("audio");
+        const coverFile = form.get("cover");
 
         if (title.length < 2) {
           return json({ error: "Track title must be at least 2 characters." }, request, 400);
@@ -367,14 +412,31 @@ export default {
         const trackId = "trk_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
         const r2Key = `uploads/${session.user.id}/${trackId}.${ext}`;
 
+        let coverR2Key: string | null = null;
+        if (coverFile instanceof File && coverFile.size > 0) {
+          if (coverFile.size > MAX_COVER_BYTES) {
+            return json({ error: "Cover artwork exceeds 2 MB limit." }, request, 413);
+          }
+          const coverBytes = new Uint8Array(await coverFile.arrayBuffer());
+          const imgMeta = detectImageMime(coverBytes);
+          if (!imgMeta) {
+            return json({ error: "Cover art must be PNG, JPEG, or WebP." }, request, 415);
+          }
+          coverR2Key = `covers/${session.user.id}/${trackId}.${imgMeta.ext}`;
+          await env.COMMUNITY_AUDIO.put(coverR2Key, coverBytes, {
+            httpMetadata: { contentType: imgMeta.mime },
+            customMetadata: { trackId, creatorId: session.user.id },
+          });
+        }
+
         await env.COMMUNITY_AUDIO.put(r2Key, buf, {
           httpMetadata: { contentType: mime },
           customMetadata: { trackId, creatorId: session.user.id, title },
         });
 
         await env.RADIO_DB.prepare(
-          `INSERT INTO tracks (id, creator_user_id, creator_name, title, channel_id, bpm, musical_key, duration_sec, audio_r2_key, content_type, cover_palette, vote_count, play_count)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0)`
+          `INSERT INTO tracks (id, creator_user_id, creator_name, title, channel_id, bpm, musical_key, duration_sec, audio_r2_key, content_type, cover_r2_key, cover_palette, notes, vote_count, play_count)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 1, 0)`
         )
           .bind(
             trackId,
@@ -386,7 +448,9 @@ export default {
             musicalKey,
             r2Key,
             mime,
-            channel.palette
+            coverR2Key,
+            channel.palette,
+            notes
           )
           .run();
 
@@ -394,7 +458,7 @@ export default {
           .bind(trackId, session.user.id)
           .run();
 
-        return json({ ok: true, id: trackId, title, channelSlug, voteCount: 1 }, request, 201);
+        return json({ ok: true, id: trackId, title, channelSlug, notes, hasCover: Boolean(coverR2Key), voteCount: 1 }, request, 201);
       }
 
       /* Owner track deletion */
@@ -405,16 +469,17 @@ export default {
           return json({ error: "Authentication required." }, request, 401);
         }
         const track = await env.RADIO_DB.prepare(
-          "SELECT audio_r2_key FROM tracks WHERE id = ? AND creator_user_id = ?"
+          "SELECT audio_r2_key, cover_r2_key FROM tracks WHERE id = ? AND creator_user_id = ?"
         )
           .bind(delMatch[1], session.user.id)
-          .first<{ audio_r2_key: string }>();
+          .first<{ audio_r2_key: string; cover_r2_key: string | null }>();
         if (!track) return json({ error: "Track not found or not owned by you." }, request, 404);
 
         await env.RADIO_DB.prepare("DELETE FROM tracks WHERE id = ? AND creator_user_id = ?")
           .bind(delMatch[1], session.user.id)
           .run();
         await env.COMMUNITY_AUDIO.delete(track.audio_r2_key);
+        if (track.cover_r2_key) await env.COMMUNITY_AUDIO.delete(track.cover_r2_key);
         return json({ ok: true, deleted: delMatch[1] }, request);
       }
 

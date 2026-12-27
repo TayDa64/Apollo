@@ -292,16 +292,15 @@ pre,
 }
 
 /* ==========================================================================
-   Sticky Studio Header & Navigation
+   Minimalist Apollo Page Strip + Compact Chevron Page Switcher
+   (Paired seamlessly under the unified LikuLabs Liquid Glass Suite Bar)
    ========================================================================== */
 
 .site-header {
-  position: sticky;
-  top: 0;
-  z-index: 60;
-  background: var(--bg-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  position: relative;
+  z-index: 55;
+  padding: 6px 0 10px;
+  background: transparent;
   border-bottom: 1px solid var(--border-hairline);
 }
 
@@ -309,8 +308,127 @@ pre,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
-  min-height: 68px;
+  gap: 14px;
+  min-height: 50px;
+}
+
+.apollo-page-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.apollo-chevron-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px 6px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(22px) saturate(1.4);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  cursor: pointer;
+  transition: transform var(--transition-fast), border-color var(--transition-fast);
+}
+
+.apollo-chevron-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent-emerald);
+}
+
+.apollo-chevron-caret {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  transition: transform var(--transition-fast);
+}
+
+.apollo-chevron-btn[aria-expanded="true"] .apollo-chevron-caret {
+  transform: rotate(180deg);
+}
+
+.apollo-page-menu {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 10px);
+  width: 296px;
+  max-width: calc(100vw - 24px);
+  padding: 10px;
+  border-radius: 20px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 24px 54px -16px rgba(15, 23, 42, 0.28);
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.apollo-page-menu[hidden] {
+  display: none !important;
+}
+
+.apollo-page-link {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: 13px;
+  color: var(--text-primary);
+  text-decoration: none;
+  transition: background-color var(--transition-fast);
+}
+
+.apollo-page-link:hover {
+  background: var(--bg-recessed);
+  color: var(--text-primary);
+}
+
+.apollo-page-link[aria-current="page"] {
+  background: var(--accent-emerald-dim);
+  color: var(--accent-emerald-ink);
+}
+
+.apollo-page-link strong {
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.apollo-page-link span {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+}
+
+.apollo-menu-divider {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 4px 6px;
+}
+
+.apollo-section-jumps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 6px 2px;
+}
+
+.apollo-section-jumps a {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-recessed);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-hairline);
+}
+
+.apollo-section-jumps a:hover {
+  border-color: var(--accent-emerald);
+  color: var(--accent-emerald-ink);
 }
 
 .brand-link {
@@ -2098,9 +2216,11 @@ pre,
    Unified LikuLabs Liquid Glass Suite Bar (shared across *.likulabs.com)
    ========================================================================== */
 .liku-suite-bar {
-  position: relative;
-  z-index: 70;
-  padding: 14px 20px 6px;
+  position: sticky;
+  top: 0;
+  z-index: 90;
+  padding: 12px 20px 8px;
+  background: linear-gradient(180deg, var(--bg-canvas) 62%, transparent 100%);
 }
 
 .liku-suite-inner {
@@ -2307,30 +2427,112 @@ pre,
 }
 
 /* ==========================================================================
-   Apollo Radio & Community Charts (Apple Music + SiriusXM Inspired)
+   Apollo Radio & Community Charts (Elevated Apple Music + SiriusXM Hybrid)
    ========================================================================== */
+.radio-page-shell {
+  padding: 36px 0 120px;
+}
+
 .radio-head {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
   gap: 18px;
-  margin-bottom: 22px;
+  margin-bottom: 24px;
 }
 
-.radio-channels-dial {
+/* Apple Music Editorial Featured #1 Hero Card */
+.radio-featured-hero {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 24px;
+  align-items: center;
+  padding: 24px;
+  border-radius: 26px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+  margin-bottom: 28px;
+  position: relative;
+  overflow: hidden;
+}
+
+.radio-featured-art {
+  width: 220px;
+  height: 220px;
+  border-radius: 20px;
+  overflow: hidden;
+  position: relative;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 20px 42px -14px rgba(15, 23, 42, 0.34);
+  flex-shrink: 0;
+}
+
+.radio-featured-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.radio-featured-body {
+  display: flex;
+  flex-direction: column;
   gap: 10px;
-  overflow-x: auto;
-  padding: 4px 2px 12px;
-  margin-bottom: 14px;
+  min-width: 0;
+}
+
+.radio-featured-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 3vw, 2.2rem);
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--text-primary);
+}
+
+.radio-featured-notes {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--text-secondary);
+  max-width: 62ch;
+}
+
+.radio-featured-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.radio-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* SiriusXM Horizontal Live Station Rail */
+.radio-channels-dial {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 12px;
+  margin-bottom: 26px;
 }
 
 .radio-channel-card {
-  flex: 0 0 auto;
-  min-width: 178px;
-  padding: 12px 14px;
-  border-radius: 18px;
+  padding: 14px 16px;
+  border-radius: 20px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
   color: var(--text-primary);
@@ -2338,7 +2540,8 @@ pre,
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  box-shadow: var(--shadow-card);
   transition: transform var(--transition-fast), border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
@@ -2353,6 +2556,13 @@ pre,
   box-shadow: var(--shadow-glow-emerald);
 }
 
+.radio-ch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .radio-ch-num {
   font-family: var(--font-mono);
   font-size: 0.7rem;
@@ -2362,15 +2572,42 @@ pre,
   color: var(--accent-emerald-ink);
 }
 
+.radio-onair-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: var(--accent-emerald-ink);
+}
+
+.radio-onair-dot::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-emerald);
+}
+
 .radio-ch-name {
-  font-size: 0.9rem;
+  font-size: 0.94rem;
   font-weight: 700;
   color: var(--text-primary);
 }
 
 .radio-ch-sub {
-  font-size: 0.74rem;
+  font-size: 0.76rem;
   color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.radio-ch-stats {
+  margin-top: auto;
+  padding-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  color: var(--text-muted);
 }
 
 .radio-toolbar {
@@ -2408,19 +2645,20 @@ pre,
   color: var(--accent-emerald-ink);
 }
 
+/* Rich Song Chart Cards */
 .radio-chart-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .radio-track-pod {
   display: grid;
-  grid-template-columns: 34px 48px minmax(0, 1fr) auto;
+  grid-template-columns: 40px 68px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 14px;
-  padding: 12px 16px;
-  border-radius: 18px;
+  gap: 16px;
+  padding: 14px 18px;
+  border-radius: 22px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-card);
@@ -2428,6 +2666,7 @@ pre,
 }
 
 .radio-track-pod:hover {
+  transform: translateY(-1px);
   border-color: var(--border-strong);
 }
 
@@ -2439,7 +2678,7 @@ pre,
 .radio-rank {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 1.05rem;
+  font-size: 1.15rem;
   font-weight: 700;
   color: var(--text-muted);
   text-align: center;
@@ -2450,37 +2689,94 @@ pre,
 }
 
 .radio-art-btn {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
+  width: 68px;
+  height: 68px;
+  border-radius: 15px;
   border: 1px solid var(--border-hairline);
   color: #FFFFFF;
-  font-size: 0.95rem;
+  font-size: 1.05rem;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 6px 14px rgba(15, 23, 42, 0.14);
+  overflow: hidden;
+  position: relative;
+  box-shadow: 0 10px 22px -8px rgba(15, 23, 42, 0.28);
+  padding: 0;
 }
 
-.art-sage { background: linear-gradient(135deg, #2D8A73, #68B8A2); }
-.art-sky { background: linear-gradient(135deg, #2A6E94, #6FB1D4); }
-.art-amber { background: linear-gradient(135deg, #A96D24, #D9A258); }
-.art-violet { background: linear-gradient(135deg, #5C4B9E, #9687CC); }
-.art-coral { background: linear-gradient(135deg, #B54759, #DF8190); }
+.radio-art-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.radio-art-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.24);
+  transition: background-color var(--transition-fast);
+}
+
+.radio-art-btn:hover .radio-art-overlay,
+.radio-track-pod.is-playing .radio-art-overlay {
+  background: rgba(15, 23, 42, 0.42);
+}
+
+.art-sage { background: linear-gradient(135deg, #257D68, #6CC0A8); }
+.art-sky { background: linear-gradient(135deg, #236387, #72B6D9); }
+.art-amber { background: linear-gradient(135deg, #9C621D, #DFA962); }
+.art-violet { background: linear-gradient(135deg, #534294, #9B8CD1); }
+.art-coral { background: linear-gradient(135deg, #AA3E50, #E08291); }
 
 .radio-track-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.radio-track-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
 .radio-track-title {
-  font-size: 0.96rem;
+  font-size: 1rem;
   font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.radio-eq-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.radio-eq-bars span {
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent-emerald);
+  animation: radioEqBounce 0.9s ease-in-out infinite alternate;
+}
+
+.radio-eq-bars span:nth-child(2) { animation-delay: 0.22s; }
+.radio-eq-bars span:nth-child(3) { animation-delay: 0.45s; }
+
+@keyframes radioEqBounce {
+  0% { height: 3px; }
+  100% { height: 13px; }
 }
 
 .radio-track-meta {
@@ -2490,7 +2786,17 @@ pre,
   align-items: center;
   font-size: 0.78rem;
   color: var(--text-secondary);
-  margin-top: 2px;
+}
+
+.radio-track-notes {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .radio-ch-tag {
@@ -2503,18 +2809,25 @@ pre,
   color: var(--text-secondary);
 }
 
+.radio-vote-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
 .radio-vote-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
+  padding: 8px 15px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
   background: var(--bg-recessed);
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.82rem;
+  font-size: 0.84rem;
   font-weight: 700;
   cursor: pointer;
   transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
@@ -2527,13 +2840,33 @@ pre,
   color: var(--accent-emerald-ink);
 }
 
-.radio-submit-drawer {
-  padding: 18px 20px;
-  border-radius: 20px;
+.radio-plays-tag {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+/* Compact Radio Spotlight Banner on Studio DAW index.html */
+.radio-spotlight-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 24px 28px;
+  border-radius: 24px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-card);
-  margin-bottom: 18px;
+}
+
+.radio-submit-drawer {
+  padding: 20px 22px;
+  border-radius: 22px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+  margin-bottom: 20px;
 }
 
 .radio-submit-drawer[hidden] {
@@ -2564,7 +2897,8 @@ pre,
 }
 
 .radio-field input,
-.radio-field select {
+.radio-field select,
+.radio-field textarea {
   padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--border-strong);
@@ -2573,11 +2907,22 @@ pre,
   font: inherit;
 }
 
+.radio-field-half {
+  grid-column: span 2;
+}
+
 .radio-field-wide {
   grid-column: span 4;
 }
 
 @media (max-width: 820px) {
+  .radio-featured-hero {
+    grid-template-columns: 1fr;
+  }
+  .radio-featured-art {
+    width: 100%;
+    height: 180px;
+  }
   .radio-submit-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2592,12 +2937,12 @@ pre,
   left: 50%;
   bottom: 18px;
   transform: translateX(-50%);
-  width: min(860px, calc(100vw - 24px));
+  width: min(920px, calc(100vw - 24px));
   z-index: 95;
   border-radius: 24px;
-  padding: 10px 14px;
+  padding: 10px 16px;
   display: grid;
-  grid-template-columns: 42px minmax(0, 1.1fr) auto minmax(120px, 1fr) auto;
+  grid-template-columns: 44px minmax(0, 1.15fr) auto minmax(120px, 1fr) auto auto;
   align-items: center;
   gap: 12px;
 }
@@ -2607,9 +2952,19 @@ pre,
 }
 
 .radio-mini-art {
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   border-radius: 11px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.radio-mini-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .radio-mini-meta {
@@ -2617,7 +2972,7 @@ pre,
 }
 
 .radio-mini-title {
-  font-size: 0.84rem;
+  font-size: 0.86rem;
   font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
@@ -2674,14 +3029,19 @@ pre,
 
 @media (max-width: 720px) {
   .radio-mini-player {
-    grid-template-columns: 36px minmax(0, 1fr) auto auto;
+    grid-template-columns: 38px minmax(0, 1fr) auto auto;
   }
-  .radio-mini-scrub {
+  .radio-mini-scrub,
+  #radio-mini-vote {
     display: none;
   }
   .radio-track-pod {
-    grid-template-columns: 26px 42px minmax(0, 1fr) auto;
+    grid-template-columns: 28px 52px minmax(0, 1fr) auto;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 12px;
+  }
+  .radio-art-btn {
+    width: 52px;
+    height: 52px;
   }
 }

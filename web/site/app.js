@@ -888,20 +888,76 @@
     }
 
     const STORAGE_KEY_THEME = "likulabs_hub_theme_v1";
+    const STORAGE_KEY_VISION = "likulabs_hub_vision_v1";
+    const VALID_THEMES = ["pastel", "light", "dark", "system"];
+    const VALID_VISIONS = ["standard", "deutan", "tritan", "contrast"];
     const rootEl = document.documentElement;
     const authApi = window.LIKULABS_AUTH || null;
-    const shared = authApi && typeof authApi.readSharedTheme === "function" ? authApi.readSharedTheme() : null;
-    let themePref = (shared && shared.themePref) || "pastel";
-    let visionMode = (shared && shared.visionMode) || "standard";
-    try {
-      const saved = window.localStorage && window.localStorage.getItem(STORAGE_KEY_THEME);
-      if (!shared && saved) {
-        if (saved === "light" || saved === "dark" || saved === "pastel" || saved === "system") {
-          themePref = saved;
+
+    function readVisionCookie() {
+      try {
+        const parts = String(document.cookie || "").split(";");
+        for (let i = 0; i < parts.length; i++) {
+          const idx = parts[i].indexOf("=");
+          if (idx > 0 && parts[i].slice(0, idx).trim() === "likulabs_vision") {
+            const val = decodeURIComponent(parts[i].slice(idx + 1).trim());
+            if (VALID_VISIONS.includes(val)) return val;
+          }
         }
+      } catch (_) {
+        /* ignore */
       }
-    } catch (_) {
-      /* ignore storage errors */
+      return "";
+    }
+
+    function writeVisionPref(val) {
+      if (!VALID_VISIONS.includes(val)) return;
+      try {
+        if (window.localStorage) window.localStorage.setItem(STORAGE_KEY_VISION, val);
+      } catch (_) {
+        /* ignore */
+      }
+      try {
+        const host = String((window.location && window.location.hostname) || "").toLowerCase();
+        const domainAttr = host === "likulabs.com" || host.endsWith(".likulabs.com")
+          ? "; Domain=.likulabs.com; Secure"
+          : "";
+        document.cookie =
+          "likulabs_vision=" +
+          encodeURIComponent(val) +
+          "; Path=/; Max-Age=31536000; SameSite=Lax" +
+          domainAttr;
+      } catch (_) {
+        /* ignore */
+      }
+    }
+
+    let themePref = "pastel";
+    const sharedTheme =
+      authApi && typeof authApi.readSharedTheme === "function"
+        ? authApi.readSharedTheme("pastel")
+        : "";
+    if (typeof sharedTheme === "string" && VALID_THEMES.includes(sharedTheme)) {
+      themePref = sharedTheme;
+    } else if (sharedTheme && typeof sharedTheme.themePref === "string" && VALID_THEMES.includes(sharedTheme.themePref)) {
+      themePref = sharedTheme.themePref;
+    } else {
+      try {
+        const saved = window.localStorage && window.localStorage.getItem(STORAGE_KEY_THEME);
+        if (saved && VALID_THEMES.includes(saved)) themePref = saved;
+      } catch (_) {
+        /* ignore storage errors */
+      }
+    }
+
+    let visionMode = readVisionCookie() || "standard";
+    if (visionMode === "standard") {
+      try {
+        const savedVision = window.localStorage && window.localStorage.getItem(STORAGE_KEY_VISION);
+        if (savedVision && VALID_VISIONS.includes(savedVision)) visionMode = savedVision;
+      } catch (_) {
+        /* ignore */
+      }
     }
 
     function resolveThemeMode() {
@@ -913,7 +969,7 @@
       return themePref;
     }
 
-    function applyTheme() {
+    function applyTheme(shouldPersist) {
       const resolved = resolveThemeMode();
       if (rootEl && rootEl.dataset) {
         rootEl.dataset.resolvedTheme = resolved;
@@ -928,17 +984,20 @@
           resolved === "dark" ? "#0E1515" : resolved === "light" ? "#F6F9F8" : "#EEF5F2"
         );
       }
-      try {
-        if (window.localStorage) window.localStorage.setItem(STORAGE_KEY_THEME, themePref);
-      } catch (_) {
-        /* ignore */
-      }
-      if (authApi && typeof authApi.writeSharedTheme === "function") {
-        authApi.writeSharedTheme({ themePref: themePref, visionMode: visionMode });
+      if (shouldPersist) {
+        try {
+          if (window.localStorage) window.localStorage.setItem(STORAGE_KEY_THEME, themePref);
+        } catch (_) {
+          /* ignore */
+        }
+        if (authApi && typeof authApi.writeSharedTheme === "function") {
+          authApi.writeSharedTheme(themePref);
+        }
+        writeVisionPref(visionMode);
       }
     }
 
-    applyTheme();
+    applyTheme(false);
     if (typeof window.matchMedia === "function") {
       try {
         const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -1054,7 +1113,7 @@
         b.addEventListener("click", function (e) {
           e.stopPropagation();
           themePref = b.dataset.setTheme || "pastel";
-          applyTheme();
+          applyTheme(true);
           syncThemeButtons();
         });
       });
@@ -1063,7 +1122,7 @@
         b.addEventListener("click", function (e) {
           e.stopPropagation();
           visionMode = b.dataset.setVision || "standard";
-          applyTheme();
+          applyTheme(true);
           syncThemeButtons();
         });
       });
@@ -1143,6 +1202,46 @@
     if (auth) {
       auth.refreshSession();
     }
+
+    /* Wire compact Apollo Page Chevron Switcher ([data-apollo-page-toggle]) */
+    const chevronToggle = typeof document.querySelector === "function"
+      ? document.querySelector("[data-apollo-page-toggle]")
+      : null;
+    const chevronMenu = typeof document.querySelector === "function"
+      ? document.querySelector("[data-apollo-page-menu]")
+      : null;
+    if (chevronToggle && chevronMenu) {
+      chevronToggle.addEventListener("click", function (e) {
+        e.stopPropagation();
+        const open = chevronMenu.hidden;
+        chevronMenu.hidden = !open;
+        chevronToggle.setAttribute("aria-expanded", String(open));
+      });
+      document.addEventListener("click", function (e) {
+        const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+        const inside =
+          chevronMenu.contains(e.target) ||
+          chevronToggle.contains(e.target) ||
+          path.includes(chevronMenu) ||
+          path.includes(chevronToggle);
+        if (!chevronMenu.hidden && !inside) {
+          chevronMenu.hidden = true;
+          chevronToggle.setAttribute("aria-expanded", "false");
+        }
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && !chevronMenu.hidden) {
+          chevronMenu.hidden = true;
+          chevronToggle.setAttribute("aria-expanded", "false");
+        }
+      });
+      chevronMenu.querySelectorAll("a").forEach(function (link) {
+        link.addEventListener("click", function () {
+          chevronMenu.hidden = true;
+          chevronToggle.setAttribute("aria-expanded", "false");
+        });
+      });
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -1152,6 +1251,7 @@
     if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
     const dialEl = document.getElementById("radio-channels-dial");
     const listEl = document.getElementById("radio-chart-list");
+    const heroEl = document.getElementById("radio-featured-hero");
     if (!dialEl || !listEl) return;
 
     const RADIO_API =
@@ -1176,6 +1276,7 @@
     const miniNextBtn = document.getElementById("radio-mini-next");
     const miniSeek = document.getElementById("radio-mini-seek");
     const miniTime = document.getElementById("radio-mini-time");
+    const miniVoteBtn = document.getElementById("radio-mini-vote");
     const miniClose = document.getElementById("radio-mini-close");
     const metaEl = document.getElementById("radio-chart-meta");
 
@@ -1194,10 +1295,35 @@
       return m + ":" + (r < 10 ? "0" : "") + r;
     }
 
+    function openLoginMenu() {
+      const suiteBtn = document.getElementById("liku-suite-menu-btn");
+      const suitePop = document.getElementById("liku-suite-popover");
+      const acctTab = document.getElementById("liku-suite-acct-tab");
+      if (suiteBtn && suitePop && suitePop.hidden) suiteBtn.click();
+      if (acctTab) acctTab.click();
+    }
+
+    function coverInnerHtml(track, big) {
+      if (track.coverUrl) {
+        return '<img src="' + esc(track.coverUrl) + '" alt="' + esc(track.title) + ' artwork" loading="lazy" />';
+      }
+      const size = big ? 76 : 34;
+      return (
+        '<svg width="' + size + '" height="' + size + '" viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+        '<circle cx="32" cy="32" r="24" stroke="rgba(255,255,255,0.45)" stroke-width="1.8"/>' +
+        '<circle cx="32" cy="32" r="14" stroke="rgba(255,255,255,0.6)" stroke-width="1.6"/>' +
+        '<circle cx="32" cy="32" r="4.5" fill="rgba(255,255,255,0.9)"/>' +
+        "</svg>"
+      );
+    }
+
     function updateMiniPlayer() {
       if (!miniEl || !currentTrack) return;
       miniEl.hidden = false;
-      if (miniArt) miniArt.className = "radio-mini-art art-" + (currentTrack.coverPalette || "sage");
+      if (miniArt) {
+        miniArt.className = "radio-mini-art art-" + (currentTrack.coverPalette || "sage");
+        miniArt.innerHTML = coverInnerHtml(currentTrack, false);
+      }
       if (miniTitle) miniTitle.textContent = currentTrack.title;
       if (miniSub) {
         miniSub.textContent =
@@ -1209,6 +1335,33 @@
       }
       if (miniPlayBtn) {
         miniPlayBtn.textContent = audio && !audio.paused ? "\u23F8" : "\u25B6";
+      }
+      if (miniVoteBtn) {
+        miniVoteBtn.classList.toggle("is-voted", Boolean(currentTrack.userVoted));
+        miniVoteBtn.textContent = "\u25B2 " + currentTrack.voteCount;
+      }
+    }
+
+    async function voteTrack(trackId) {
+      try {
+        const resp = await fetch(RADIO_API + "/v1/tracks/" + encodeURIComponent(trackId) + "/vote", {
+          method: "POST",
+          credentials: "include",
+        });
+        if (resp.status === 401) {
+          openLoginMenu();
+          return;
+        }
+        if (resp.ok) {
+          await loadChart();
+          if (currentTrack) {
+            const refreshed = tracks.find(function (t) { return t.id === currentTrack.id; });
+            if (refreshed) currentTrack = refreshed;
+            updateMiniPlayer();
+          }
+        }
+      } catch (_) {
+        /* ignore network error */
       }
     }
 
@@ -1225,12 +1378,13 @@
         audio.play().catch(function () { /* autoplay policy */ });
       }
       updateMiniPlayer();
+      renderFeaturedHero();
       renderChart();
     }
 
     if (audio) {
-      audio.addEventListener("play", function () { updateMiniPlayer(); renderChart(); });
-      audio.addEventListener("pause", function () { updateMiniPlayer(); renderChart(); });
+      audio.addEventListener("play", function () { updateMiniPlayer(); renderFeaturedHero(); renderChart(); });
+      audio.addEventListener("pause", function () { updateMiniPlayer(); renderFeaturedHero(); renderChart(); });
       audio.addEventListener("ended", function () { playTrackByIndex(currentTrackIndex + 1); });
       audio.addEventListener("timeupdate", function () {
         if (miniSeek && audio.duration) {
@@ -1251,6 +1405,11 @@
     }
     if (miniPrevBtn) miniPrevBtn.addEventListener("click", function () { playTrackByIndex(currentTrackIndex - 1); });
     if (miniNextBtn) miniNextBtn.addEventListener("click", function () { playTrackByIndex(currentTrackIndex + 1); });
+    if (miniVoteBtn) {
+      miniVoteBtn.addEventListener("click", function () {
+        if (currentTrack) voteTrack(currentTrack.id);
+      });
+    }
     if (miniSeek && audio) {
       miniSeek.addEventListener("input", function () {
         if (audio.duration) audio.currentTime = (Number(miniSeek.value) / 100) * audio.duration;
@@ -1263,14 +1422,61 @@
       });
     }
 
+    function renderFeaturedHero() {
+      if (!heroEl) return;
+      const top = tracks[0];
+      if (!top) {
+        heroEl.hidden = true;
+        return;
+      }
+      heroEl.hidden = false;
+      const isPlaying = currentTrack && currentTrack.id === top.id && audio && !audio.paused;
+      const tabLabel = activeTab === "rising" ? "Rising Spotlight" : activeTab === "alltime" ? "#1 All-Time Chart" : "#1 Trending Now";
+      heroEl.innerHTML =
+        '<div class="radio-featured-art art-' + esc(top.coverPalette || "sage") + '">' +
+        coverInnerHtml(top, true) +
+        "</div>" +
+        '<div class="radio-featured-body">' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' +
+        '<span class="pill pill-emerald"><span class="led-dot led-emerald" aria-hidden="true"></span>' + esc(tabLabel) + "</span>" +
+        '<span class="radio-ch-tag">Ch. ' + esc(top.channelNumber) + " &middot; " + esc(top.channelName) + "</span>" +
+        '<span class="mono" style="font-size:0.75rem;color:var(--text-muted);">' + esc(top.bpm) + " BPM &middot; " + esc(top.musicalKey) + " &middot; " + esc(top.playCount) + " plays</span>" +
+        "</div>" +
+        '<h2 class="radio-featured-title">' + esc(top.title) + "</h2>" +
+        '<div style="font-size:0.9rem;font-weight:600;color:var(--text-secondary);">by ' + esc(top.creatorName) + "</div>" +
+        '<p class="radio-featured-notes">' + esc(top.notes || "Original Apollo creator submission streaming over R2.") + "</p>" +
+        '<div class="radio-featured-actions">' +
+        '<button type="button" class="btn btn-primary btn-sm" id="radio-hero-play">' + (isPlaying ? "\u23F8 Pause #1 Track" : "\u25B6 Play #1 Track") + "</button>" +
+        '<button type="button" class="radio-vote-pill' + (top.userVoted ? " is-voted" : "") + '" id="radio-hero-vote">\u25B2 ' + esc(top.voteCount) + " Votes</button>" +
+        "</div>" +
+        "</div>";
+
+      const heroPlay = document.getElementById("radio-hero-play");
+      if (heroPlay) {
+        heroPlay.addEventListener("click", function () {
+          if (currentTrack && currentTrack.id === top.id && audio) {
+            if (audio.paused) audio.play().catch(function () {});
+            else audio.pause();
+          } else {
+            playTrackByIndex(0);
+          }
+        });
+      }
+      const heroVote = document.getElementById("radio-hero-vote");
+      if (heroVote) heroVote.addEventListener("click", function () { voteTrack(top.id); });
+    }
+
     function renderDial() {
+      const totalTracks = channels.reduce(function (acc, c) { return acc + Number(c.track_count || 0); }, 0);
+      const totalPlays = channels.reduce(function (acc, c) { return acc + Number(c.total_plays || 0); }, 0);
       const allBtn =
         '<button type="button" class="radio-channel-card' +
         (!activeChannel ? " is-active" : "") +
         '" data-radio-ch="">' +
-        '<span class="radio-ch-num">ALL CHANNELS</span>' +
+        '<div class="radio-ch-top"><span class="radio-ch-num">ALL STATIONS</span><span class="radio-onair-dot">LIVE</span></div>' +
         '<span class="radio-ch-name">Global Top Chart</span>' +
-        '<span class="radio-ch-sub">All community genres</span>' +
+        '<span class="radio-ch-sub">All community channels ranked together</span>' +
+        '<span class="radio-ch-stats">' + esc(totalTracks) + " tracks &middot; " + esc(totalPlays) + " plays</span>" +
         "</button>";
       dialEl.innerHTML =
         allBtn +
@@ -1282,27 +1488,30 @@
               '" data-radio-ch="' +
               esc(c.slug) +
               '">' +
-              '<span class="radio-ch-num">CH. ' +
+              '<div class="radio-ch-top"><span class="radio-ch-num">CH. ' +
               esc(c.channel_number) +
-              " &middot; " +
-              esc(c.track_count) +
-              " tracks</span>" +
+              '</span><span class="radio-onair-dot">ON AIR</span></div>' +
               '<span class="radio-ch-name">' +
               esc(c.name) +
               "</span>" +
               '<span class="radio-ch-sub">' +
               esc(c.tagline) +
               "</span>" +
+              '<span class="radio-ch-stats">' +
+              esc(c.track_count) +
+              " tracks &middot; " +
+              esc(c.total_plays) +
+              " plays</span>" +
               "</button>"
             );
           })
           .join("");
 
       dialEl.querySelectorAll("[data-radio-ch]").forEach(function (btn) {
-        btn.addEventListener("click", function () {
+        btn.addEventListener("click", async function () {
           activeChannel = btn.dataset.radioCh || "";
           renderDial();
-          loadChart();
+          await loadChart();
         });
       });
     }
@@ -1332,16 +1541,21 @@
             (isPlaying ? "Pause " : "Play ") +
             esc(t.title) +
             '">' +
+            coverInnerHtml(t, false) +
+            '<span class="radio-art-overlay">' +
             (isPlaying ? "\u23F8" : "\u25B6") +
-            "</button>" +
+            "</span></button>" +
             '<div class="radio-track-info">' +
+            '<div class="radio-track-title-row">' +
             '<div class="radio-track-title">' +
             esc(t.title) +
             "</div>" +
+            (isPlaying ? '<span class="radio-eq-bars" aria-label="Playing"><span></span><span></span><span></span></span>' : "") +
+            "</div>" +
             '<div class="radio-track-meta">' +
-            "<span>" +
+            "<strong>" +
             esc(t.creatorName) +
-            "</span>" +
+            "</strong>" +
             '<span class="radio-ch-tag">Ch. ' +
             esc(t.channelNumber) +
             " &middot; " +
@@ -1351,9 +1565,13 @@
             esc(t.bpm) +
             " BPM &middot; " +
             esc(t.musicalKey) +
+            " &middot; " +
+            fmtTime(t.durationSec || 45) +
             "</span>" +
             "</div>" +
+            (t.notes ? '<p class="radio-track-notes">' + esc(t.notes) + "</p>" : "") +
             "</div>" +
+            '<div class="radio-vote-col">' +
             '<button type="button" class="radio-vote-pill' +
             (t.userVoted ? " is-voted" : "") +
             '" data-vote-track="' +
@@ -1366,6 +1584,8 @@
             esc(t.voteCount) +
             "</span>" +
             "</button>" +
+            '<span class="radio-plays-tag">' + esc(t.playCount) + " plays</span>" +
+            "</div>" +
             "</article>"
           );
         })
@@ -1384,24 +1604,8 @@
       });
 
       listEl.querySelectorAll("[data-vote-track]").forEach(function (btn) {
-        btn.addEventListener("click", async function () {
-          const trackId = btn.dataset.voteTrack;
-          try {
-            const resp = await fetch(RADIO_API + "/v1/tracks/" + encodeURIComponent(trackId) + "/vote", {
-              method: "POST",
-              credentials: "include",
-            });
-            if (resp.status === 401) {
-              const acctBtn = document.getElementById("apollo-account-btn");
-              if (acctBtn) acctBtn.click();
-              return;
-            }
-            if (resp.ok) {
-              loadChart();
-            }
-          } catch (_) {
-            /* ignore network error */
-          }
+        btn.addEventListener("click", function () {
+          voteTrack(btn.dataset.voteTrack);
         });
       });
     }
@@ -1428,6 +1632,7 @@
         if (metaEl) {
           metaEl.textContent = "Live D1 \u00B7 " + tracks.length + " track" + (tracks.length === 1 ? "" : "s") + " ranked";
         }
+        renderFeaturedHero();
         renderChart();
       } catch (_) {
         if (metaEl) metaEl.textContent = "Radio stream reconnecting...";
@@ -1475,7 +1680,7 @@
     if (submitForm) {
       submitForm.addEventListener("submit", async function (e) {
         e.preventDefault();
-        if (submitStatus) submitStatus.textContent = "Uploading audio to Apollo R2...";
+        if (submitStatus) submitStatus.textContent = "Uploading audio & artwork to Apollo R2...";
         try {
           const fd = new FormData(submitForm);
           const res = await fetch(RADIO_API + "/v1/tracks", {
@@ -1486,8 +1691,7 @@
           const data = await res.json().catch(function () { return {}; });
           if (res.status === 401) {
             if (submitStatus) submitStatus.textContent = "Sign in with your LikuLabs Account first to publish tracks.";
-            const acctBtn = document.getElementById("apollo-account-btn");
-            if (acctBtn) acctBtn.click();
+            openLoginMenu();
             return;
           }
           if (!res.ok) {

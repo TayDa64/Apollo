@@ -12,6 +12,7 @@ const SITE_DIR = __dirname;
 
 const REQUIRED_FILES = [
   "index.html",
+  "radio.html",
   "styles.css",
   "app.js",
   "docs.html",
@@ -30,6 +31,7 @@ const REQUIRED_FILES = [
 
 const HTML_FILES = [
   "index.html",
+  "radio.html",
   "docs.html",
   "success.html",
   "terms.html",
@@ -330,7 +332,8 @@ test("G23D-01.10: all internal HTML links, assets, and fragment anchors resolve 
         continue;
       }
 
-      const [rawTarget, fragment] = ref.split("#");
+      const [rawTargetWithQuery, fragment] = ref.split("#");
+      const rawTarget = rawTargetWithQuery.split("?")[0];
       const targetRel = rawTarget ? rawTarget.replace(/^\.\//, "") : htmlFile;
       const targetFull = path.resolve(SITE_DIR, targetRel);
 
@@ -414,8 +417,9 @@ test("G23E-D1.1: #requirements section & nav link exist with exact Bundle 1 Core
   }
 });
 
-test("G23E-D1.2: index.html highlights SHA-256 verified In-App Auto-Updater in Download and FAQ sections", () => {
+test("G23E-D1.2: index.html Download and docs.html FAQ highlight SHA-256 verified In-App Auto-Updater", () => {
   const html = readSiteFile("index.html");
+  const docsHtml = readSiteFile("docs.html");
 
   const downloadMatch = html.match(/<section\b[^>]*\bid="download"[\s\S]*?<\/section>/i);
   assert.ok(downloadMatch, "Missing #download section");
@@ -434,8 +438,8 @@ test("G23E-D1.2: index.html highlights SHA-256 verified In-App Auto-Updater in D
     "#download auto-updater highlight must explain Settings check, SHA-256 verification, and in-place upgrade preserving projects and presets"
   );
 
-  const faqMatch = html.match(/<section\b[^>]*\bid="faq"[\s\S]*?<\/section>/i);
-  assert.ok(faqMatch, "Missing #faq section");
+  const faqMatch = docsHtml.match(/<section\b[^>]*\bid="faq"[\s\S]*?<\/section>/i);
+  assert.ok(faqMatch, "Missing #faq section in docs.html");
   const faqHtml = faqMatch[0];
   assert.ok(
     faqHtml.includes("In-App Auto-Updater") && faqHtml.includes("SHA-256"),
@@ -712,11 +716,13 @@ const DOCS_REQUIRED_SECTIONS = [
   "tutorial-stems-pads",
   "tutorial-synth-fx",
   "auto-updater",
-  "shortcuts-export"
+  "shortcuts-export",
+  "faq"
 ];
 
 const DOCS_LINKED_PAGES = [
   "index.html",
+  "radio.html",
   "support.html",
   "success.html",
   "privacy.html",
@@ -749,11 +755,11 @@ test("G23P4-01.1: docs.html, docs.css, and assets/docs/screenshots.json exist, a
   }
 
   const docsHtml = readSiteFile("docs.html");
-  const stylesIdx = docsHtml.indexOf('href="styles.css"');
-  const docsCssIdx = docsHtml.indexOf('href="docs.css"');
-  assert.ok(stylesIdx >= 0, "docs.html must load styles.css");
-  assert.ok(docsCssIdx > stylesIdx, "docs.html must load docs.css after styles.css");
-  assert.ok(docsHtml.includes('src="app.js"'), "docs.html must load app.js");
+  const stylesMatch = docsHtml.match(/href="styles\.css(?:\?[^"]*)?"/);
+  const docsCssMatch = docsHtml.match(/href="docs\.css(?:\?[^"]*)?"/);
+  assert.ok(stylesMatch, "docs.html must load styles.css");
+  assert.ok(docsCssMatch && docsCssMatch.index > stylesMatch.index, "docs.html must load docs.css after styles.css");
+  assert.ok(/src="app\.js(?:\?[^"]*)?"/.test(docsHtml), "docs.html must load app.js");
   assert.ok(docsHtml.includes('role="dialog"'), "docs.html must include accessible lightbox dialog");
 
   // Verify inline lightbox + TOC script compiles and works behaviorally in a mock DOM sandbox
@@ -1199,6 +1205,7 @@ test("G23P4-01.5: strict zero-leak check across all web/site/ text files (repo h
     "docs.css",
     "assets/docs/screenshots.json",
     "index.html",
+    "radio.html",
     "support.html",
     "success.html",
     "privacy.html",
@@ -1313,4 +1320,35 @@ test("G23G-01.2: docs.html documents laptop-friendly navigation shortcuts alongs
 
   assert.ok(find(/^Home \/ Shift\+Home/), "Home / Shift+Home row must remain");
   assert.ok(find(/^End \/ Shift\+End/), "End / Shift+End row must remain");
+});
+
+test("G23P5-01.1: radio.html and unified Apollo chevron page switcher are wired across all Apollo pages", () => {
+  const radioHtml = readSiteFile("radio.html");
+  for (const requiredId of [
+    "radio-featured-hero",
+    "radio-channels-dial",
+    "radio-chart-list",
+    "radio-submit-form",
+    "radio-mini-player",
+    "radio-mini-vote",
+    "radio-mini-seek"
+  ]) {
+    assert.ok(radioHtml.includes(`id="${requiredId}"`), `radio.html missing id="${requiredId}"`);
+  }
+  assert.ok(radioHtml.includes('name="cover"'), "radio.html submission form must accept optional cover art");
+  assert.ok(radioHtml.includes('name="notes"'), "radio.html submission form must accept creator DAW notes");
+
+  for (const page of HTML_FILES) {
+    const html = readSiteFile(page);
+    assert.ok(html.includes("data-apollo-page-toggle"), `${page} missing unified Apollo chevron page toggle`);
+    assert.ok(html.includes("data-apollo-page-menu"), `${page} missing unified Apollo chevron page menu`);
+    assert.ok(/styles\.css\?v=/.test(html), `${page} missing cache-busted styles.css query param`);
+    assert.ok(/app\.js\?v=/.test(html), `${page} missing cache-busted app.js query param`);
+  }
+
+  // Cross-subdomain theme cookie sync contract check: app.js must read & write string themePref via LIKULABS_AUTH
+  const js = readSiteFile("app.js");
+  assert.ok(js.includes('authApi.readSharedTheme("pastel")'), "app.js must read shared theme string from LIKULABS_AUTH");
+  assert.ok(js.includes("authApi.writeSharedTheme(themePref)"), "app.js must write string themePref to LIKULABS_AUTH");
+  assert.equal(js.includes("writeSharedTheme({"), false, "app.js must not pass an object to writeSharedTheme");
 });
