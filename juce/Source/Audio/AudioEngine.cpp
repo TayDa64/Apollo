@@ -2992,6 +2992,13 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
 
         const juce::String nameLower = trackName.trim().toLowerCase();
         const juce::String genreLower = genre.trim().toLowerCase();
+        juce::String genreNorm = genreLower;
+        genreNorm = genreNorm.replaceCharacter('-', '_');
+        genreNorm = genreNorm.replaceCharacter(' ', '_');
+        genreNorm = genreNorm.replaceCharacter('\t', '_');
+        genreNorm = genreNorm.replaceCharacter('/', '_');
+        while (genreNorm.contains("__"))
+            genreNorm = genreNorm.replace("__", "_");
         const juce::String famLower = itemFamily.trim().toLowerCase();
         const juce::String roleLower = itemCanonicalRole.trim().toLowerCase();
 
@@ -3017,22 +3024,23 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
 
         // 2. Orchestral / classical / cinematic / film-score / symphonic genres preserve
         //    FluidR3_GM.sf2 over unpinned expansion kits across all tracks.
-        const bool isOrchestralGenre = genreLower.contains("cinematic")
-            || genreLower.contains("classical")
-            || genreLower.contains("orchestral")
-            || genreLower.contains("film_score")
-            || genreLower.contains("film score")
-            || genreLower.contains("symphon");
+        const bool isOrchestralGenre = genreNorm.contains("cinematic")
+            || genreNorm.contains("classical")
+            || genreNorm.contains("orchestral")
+            || genreNorm.contains("film_score")
+            || genreNorm.contains("symphon");
         if (isOrchestralGenre)
             return true;
 
         // 3. Non-orchestral drum kits: preserve FluidR3_GM.sf2 Bank 128 for explicit acoustic/GM
-        //    drum kits across all genres (e.g. "Drums: studio_gm_acoustic_drum_kit", "Jazz Kit")
-        //    and for generic drum tracks in acoustic/live drum genres (jazz, rock, acoustic, folk,
-        //    blues, country, traditional, latin, reggae), so Live Mix matches FluidSynth Master WAV
-        //    instead of remapping GM notes onto an unpinned 16-pad MPC expansion kit. Explicit
-        //    electronic/MPC/expansion kits and generic beat-genre drum tracks (e.g. "Drums" in trap,
-        //    hip_hop, boom_bap, lofi) continue auto-routing to expansion drum kits.
+        //    drum kits across all genres (e.g. "Drums: studio_gm_acoustic_drum_kit", "Jazz Kit"),
+        //    for generic drum tracks in acoustic/live drum genres (jazz, rock, acoustic, folk,
+        //    blues, country, traditional, latin, reggae), and (v1.0.1) for generic drum tracks in
+        //    beat genres (trap, hip_hop, boom_bap, lofi and normalized hyphen/space/case variants)
+        //    so Live Mix matches FluidSynth Master WAV instead of remapping GM notes onto an
+        //    unpinned 16-pad MPC expansion kit. Explicit electronic/MPC/expansion kits (e.g.
+        //    "Trap 808 Drums", "MPC Expansion Pad Kit") and generic drum tracks in non-beat
+        //    electronic genres (e.g. edm, house, techno) continue auto-routing to expansion kits.
         const bool isDrumKitTrack = (midiChannel == 9)
             || (famLower == "drums")
             || (roleLower == "drum_kit");
@@ -3067,17 +3075,25 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
             if (isExplicitAcousticGmKit)
                 return true;
 
-            const bool isAcousticDrumGenre = genreLower.contains("jazz")
-                || genreLower.contains("rock")
-                || genreLower.contains("acoustic")
-                || genreLower.contains("folk")
-                || genreLower.contains("blues")
-                || genreLower.contains("country")
-                || genreLower.contains("traditional")
-                || genreLower.contains("latin")
-                || genreLower.contains("reggae");
+            const bool isAcousticDrumGenre = genreNorm.contains("jazz")
+                || genreNorm.contains("rock")
+                || genreNorm.contains("acoustic")
+                || genreNorm.contains("folk")
+                || genreNorm.contains("blues")
+                || genreNorm.contains("country")
+                || genreNorm.contains("traditional")
+                || genreNorm.contains("latin")
+                || genreNorm.contains("reggae");
 
-            if (!isExplicitElectronicOrMpcKit && isAcousticDrumGenre)
+            const bool isBeatDrumParityGenre = genreNorm.contains("trap")
+                || genreNorm.contains("hip_hop")
+                || genreNorm.contains("hiphop")
+                || genreNorm.contains("boom_bap")
+                || genreNorm.contains("boombap")
+                || genreNorm.contains("lofi")
+                || genreNorm.contains("lo_fi");
+
+            if (!isExplicitElectronicOrMpcKit && (isAcousticDrumGenre || isBeatDrumParityGenre))
                 return true;
 
             return false;

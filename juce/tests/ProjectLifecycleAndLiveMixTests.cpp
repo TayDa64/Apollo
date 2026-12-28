@@ -6629,9 +6629,14 @@ void testG211A1_TimpaniAndOrchestralGmPreservation()
     EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
         48, 0, "Strings", "cinematic", "xpm", "Strings", "strings"));
 
-    // Non-orchestral hip-hop / trap expansion drum kits MUST NOT be blocked
-    EXPECT(!mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+    // v1.0.1 beat-genre parity: generic "Drums" in trap preserves GM SF2 over unpinned expansions,
+    // while explicit electronic/trap expansion kits and non-beat electronic genres MUST NOT be blocked.
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
         0, 9, "Drums", "trap", "xpm", "Drums", "drum_kit"));
+    EXPECT(!mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Trap 808 Drums", "trap", "xpm", "Drums", "drum_kit"));
+    EXPECT(!mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "edm", "xpm", "Drums", "drum_kit"));
 
     // G21A-01 compatibility: shouldPreserveGmSoundFontOverAutoSynth stays intact for sfz:custom_strings
     EXPECT(!mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
@@ -8063,9 +8068,11 @@ void testG22_4_A1_GmAcousticDrumKitPreservationOverAutoExpansionGate()
     EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
         0, 9, "Drums", "latin", "xpm", "Drums", "drum_kit") == true);
 
-    // 3. Generic "Drums" in trap (G21.1-A1) and explicit electronic/MPC expansion kits must return false
+    // 3. Non-beat electronic genres and explicit electronic/MPC expansion kits must return false
     EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
-        0, 9, "Drums", "trap", "xpm", "Drums", "drum_kit") == false);
+        0, 9, "Drums", "edm", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "house", "xpm", "Drums", "drum_kit") == false);
     EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
         0, 9, "Trap 808 Drums", "trap", "xpm", "Drums", "drum_kit") == false);
     EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
@@ -8076,6 +8083,107 @@ void testG22_4_A1_GmAcousticDrumKitPreservationOverAutoExpansionGate()
         0, 9, "MPC Expansion Pad Kit", "jazz", "xpm", "Drums", "drum_kit") == false);
 
     std::cout << "[PASS] G22.4-A1 GM/Acoustic Drum Kit Preservation Over Auto-Expansion Gate passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 43] Apollo v1.0.1 Track B: Beat-Genre Drum-Kit Parity Over Auto-Expansions
+//==============================================================================
+void testV101BeatGenreDrumKitParityOverAutoExpansionGate()
+{
+    std::cout << "Running testV101BeatGenreDrumKitParityOverAutoExpansionGate..." << std::endl;
+
+    // 1. Canonical beat genres (trap, hip_hop, boom_bap, lofi + subgenres) preserve GM SF2
+    //    over unpinned auto-expansion kits (.xpm, .sfz, .sf2, multisample) for deterministic
+    //    Live Mix vs offline FluidSynth Master WAV drum parity.
+    for (const char* srcType : { "xpm", "sfz", "sf2", "multisample", "audio", "sample" })
+    {
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", "trap", srcType, "Drums", "drum_kit") == true);
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", "hip_hop", srcType, "Drums", "drum_kit") == true);
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", "boom_bap", srcType, "Drums", "drum_kit") == true);
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", "lofi", srcType, "Drums", "drum_kit") == true);
+    }
+
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "dark_trap", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "trap_soul", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "lofi_hip_hop", "xpm", "Drums", "drum_kit") == true);
+
+    // 2. Normalized hyphen / space / slash / mixed-case / concatenated genre variants
+    for (const char* beatVariant : {
+        "TRAP", "Trap", "  trap  ", "Dark-Trap", "Trap Soul",
+        "hip-hop", "Hip-Hop", "HIP HOP", "hip hop", "hip  -  hop", "hip/hop", "hiphop", "HipHop",
+        "boom-bap", "Boom-Bap", "BOOM BAP", "boom bap", "boom  -  bap", "boombap", "BoomBap",
+        "lo-fi", "Lo-Fi", "LO-FI", "lo fi", "lo_fi", "Lo - Fi", "LOFI", "LoFi", "Lo-Fi Hip-Hop"
+    })
+    {
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", beatVariant, "xpm", "Drums", "drum_kit") == true);
+    }
+
+    // Drum kit detection via itemFamily or itemCanonicalRole even when channel != 9
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 0, "Drum Kit", "hip-hop", "xpm", "Drums", "") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 0, "Beat Drums", "boom-bap", "sfz", "", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "", "lo-fi", "sf2", "Drums", "drum_kit") == true);
+
+    // 3. Existing orchestral / acoustic behaviors remain preserved
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        47, 9, "Timpani", "trap", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "film-score", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "jazz", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums: studio_gm_acoustic_drum_kit", "edm", "xpm", "Drums", "drum_kit") == true);
+
+    // 4. Negative / non-beat cases MUST continue returning false
+    for (const char* nonBeatGenre : {
+        "edm", "house", "techno", "dubstep", "electronic", "synthwave",
+        "pop", "rnb", "neo_soul", "g_funk", "ambient", ""
+    })
+    {
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", nonBeatGenre, "xpm", "Drums", "drum_kit") == false);
+    }
+
+    // Explicit electronic / 808 / 909 / MPC / expansion kits in beat genres MUST still allow expansions
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Trap 808 Drums", "trap", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Electronic 909 Kit", "hip-hop", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "MPC Expansion Pad Kit", "boom-bap", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Sample Pad Kit", "lo-fi", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "XPM Drum Kit", "hip_hop", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Synth Drums", "lofi", "xpm", "Drums", "drum_kit") == false);
+
+    // Non-expansion sourceTypes MUST return false even in beat genres
+    for (const char* nonExpSrc : { "studio", "analog", "vst3", "" })
+    {
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", "trap", nonExpSrc, "Drums", "drum_kit") == false);
+        EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+            0, 9, "Drums", "hip-hop", nonExpSrc, "Drums", "drum_kit") == false);
+    }
+
+    // Melodic synth / 808 roles in beat genres MUST still allow expansions
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        38, 1, "808 Bass", "trap", "sfz", "Bass", "bass") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        80, 2, "Synth Lead", "hip_hop", "sfz", "Lead", "lead") == false);
+
+    std::cout << "[PASS] v1.0.1 Track B Beat-Genre Drum-Kit Parity Over Auto-Expansion Gate passed!" << std::endl;
 }
 } // namespace
 
@@ -8172,9 +8280,12 @@ int main()
     // [TEST 42] Slice 22.4 Gate (G22.4-A1)
     testG22_4_A1_GmAcousticDrumKitPreservationOverAutoExpansionGate();
 
+    // [TEST 43] Apollo v1.0.1 Track B Beat-Genre Drum-Kit Parity Gate
+    testV101BeatGenreDrumKitParityOverAutoExpansionGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 42 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 + Slice 22.3 + Slice 22.4 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 43 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 + Slice 22.3 + Slice 22.4 + v1.0.1 Track B Gates) passed!" << std::endl;
         return 0;
     }
 

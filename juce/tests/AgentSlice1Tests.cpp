@@ -10534,8 +10534,23 @@ void testG23C_A1_LicenseActivationOfflineGraceUiAndStandalonePaths()
         EXPECT(roundTripped.isEntitled() == true);
     }
 
-    // 2. LicenseManager activate, 30d offline cache, verify (unreachable/200/403 revoked), deactivate
+    // 2. LicenseManager custom-domain default + legacy fallback compatibility + activate/verify/deactivate
     {
+        EXPECT(juce::String(kDefaultLicenseApiBaseUrl) == "https://api.likulabs.com");
+        EXPECT(juce::String(kLegacyLicenseApiBaseUrl) == "https://apollo-license-api.liku408.workers.dev");
+        EXPECT(isSafeLicenseApiUrl(kDefaultLicenseApiBaseUrl) == true);
+        EXPECT(isSafeLicenseApiUrl(kLegacyLicenseApiBaseUrl) == true);
+
+        {
+            LicenseManager defaultMgr;
+            if (juce::SystemStats::getEnvironmentVariable(kLicenseApiEnvVar, {}).trim().isEmpty())
+                EXPECT(defaultMgr.getApiBaseUrl() == "https://api.likulabs.com");
+            EXPECT(defaultMgr.setApiBaseUrl(kLegacyLicenseApiBaseUrl) == true);
+            EXPECT(defaultMgr.getApiBaseUrl() == kLegacyLicenseApiBaseUrl);
+            EXPECT(defaultMgr.setApiBaseUrl(kDefaultLicenseApiBaseUrl) == true);
+            EXPECT(defaultMgr.getApiBaseUrl() == kDefaultLicenseApiBaseUrl);
+        }
+
         auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
                           .getChildFile("apollo_g23c_lic_" + juce::Uuid().toString().substring(0, 8));
         tmpDir.createDirectory();
@@ -10986,10 +11001,21 @@ void testG23E_A1_AutoUpdaterSha256SettingsUiAndAppStateLicense()
         EXPECT(flatManifest.minOs == "Windows 11 64-bit");
     }
 
-    // 3. UpdateManager::checkForUpdates() via mock HttpGetFn (newer, equal, offline/error)
+    // 3. UpdateManager default custom-domain URL + legacy fallback + checkForUpdates() via mock HttpGetFn
     {
+        EXPECT(juce::String(kDefaultManifestUrl) == "https://api.likulabs.com/v1/manifest");
+        EXPECT(juce::String(kLegacyManifestUrl) == "https://apollo-license-api.liku408.workers.dev/v1/manifest");
+        EXPECT(UpdateManager::isSafeHttpsOrLoopbackUrl(kDefaultManifestUrl) == true);
+        EXPECT(UpdateManager::isSafeHttpsOrLoopbackUrl(kLegacyManifestUrl) == true);
+
         UpdateManager mgr;
-        mgr.setManifestUrl("https://apollo-license-api.liku408.workers.dev/v1/manifest");
+        if (juce::SystemStats::getEnvironmentVariable(kManifestUrlEnvVar, {}).trim().isEmpty())
+            EXPECT(mgr.getManifestUrl() == "https://api.likulabs.com/v1/manifest");
+        // Verify legacy v1.0.0 workers.dev manifest URL remains accepted as override/fallback
+        mgr.setManifestUrl(kLegacyManifestUrl);
+        EXPECT(mgr.getManifestUrl() == kLegacyManifestUrl);
+        mgr.setManifestUrl(kDefaultManifestUrl);
+        EXPECT(mgr.getManifestUrl() == kDefaultManifestUrl);
 
         // Newer version -> ok == true, updateAvailable == true
         mgr.setHttpGetForTesting([](const juce::String&) -> UpdateManager::HttpGetResponse {

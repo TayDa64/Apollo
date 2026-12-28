@@ -1308,11 +1308,14 @@ public:
                                                        const juce::String& genre,
                                                        const juce::String& candidatePresetId) noexcept;
 
-    /** Slice 21.1: Policy deciding whether FluidR3_GM.sf2 should be preserved over an
+    /** Slice 21.1 / v1.0.1: Policy deciding whether FluidR3_GM.sf2 should be preserved over an
         unpinned expansion/sample kit ("xpm"/"sfz"/"sf2") during automatic catalog role routing.
         Returns true for orchestral pitched percussion (prog 47, 8..15, or timpani/kettledrum names)
-        in ANY genre, and for orchestral/acoustic genres or acoustic GM programs, while returning
-        false for hip-hop/trap/electronic expansion drum kits and explicit synth/808 roles. */
+        in ANY genre, for orchestral/acoustic genres and acoustic GM programs, for explicit
+        acoustic/GM drum kits, and for generic drum tracks in beat genres (trap, hip_hop, boom_bap,
+        lofi and separator/case variants) for Live Mix vs Master WAV parity, while returning false
+        for explicit electronic/808/MPC/expansion drum kits, non-beat electronic genres, and
+        explicit synth/808 melodic roles. */
     static bool shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
                                                            int midiChannel,
                                                            const juce::String& trackName,
