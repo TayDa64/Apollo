@@ -188,6 +188,9 @@ test("HUB-06: auth.js compiles cleanly and exposes cross-subdomain auth & theme 
   assert.equal(auth.initialsFor("Tay Liku", "tay@likulabs.com"), "TL");
   const client = auth.createAuthClient();
   assert.equal(client.getState().authenticated, false);
+  assert.equal(typeof client.openAuthModal, "function");
+  assert.equal(authJs.toLowerCase().includes("cloudflare secrets"), false);
+  assert.equal(authJs.toLowerCase().includes("oauth is wired"), false);
 });
 
 test("HUB-07: overflow detection enables infinite-carousel arrows and updates state cleanly in mock DOM", () => {

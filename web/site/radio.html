@@ -7,7 +7,7 @@
   <meta name="description" content="Stream original Apollo creator tracks across live genre channels, vote songs to #1 on the community charts, and submit your own tracks to Apollo Radio by LikuLabs." />
   <meta name="theme-color" content="#EDF5F2" />
   <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
-  <link rel="stylesheet" href="styles.css?v=20261227f" />
+  <link rel="stylesheet" href="styles.css?v=20261228a" />
 </head>
 <body>
   <header class="site-header">
@@ -61,21 +61,24 @@
             Stream creator tracks. Vote songs to #1.
           </h1>
           <p style="margin:0; color:var(--text-secondary); max-width:62ch;">
-            Tune SiriusXM-style genre stations or vote tracks up the Apple Music-inspired community charts &mdash; powered by Apollo&rsquo;s dedicated D1 chart database and R2 streaming audio.
+            Tune live genre stations, vote tracks up the community charts, and remix original stems from Apollo creators.
           </p>
         </div>
       </div>
 
-      <!-- Creator Track + Cover Art Submission Drawer (R2 + D1 via LikuLabs SSO) -->
+      <!-- Creator Track + Cover Art Submission Drawer -->
       <div id="radio-submit-drawer" class="radio-submit-drawer" hidden>
         <div class="radio-submit-head">
           <div>
             <strong>Submit an Original Track to Apollo Radio</strong>
             <p style="margin:2px 0 0; font-size:0.82rem; color:var(--text-secondary);">
-              Sign in via LikuLabs &blacktriangledown; to publish your track (MP3, WAV, OGG, or M4A up to 12 MB) plus optional cover art (PNG/JPG/WebP up to 2 MB).
+              Publish your track (MP3, WAV, OGG, or M4A up to 12 MB) with optional cover art and remix stems.
             </p>
           </div>
-          <button type="button" id="radio-close-submit-btn" class="btn btn-ghost btn-sm">Close</button>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <button type="button" id="radio-submit-signin-btn" class="btn btn-secondary btn-sm">Sign In / Create Account</button>
+            <button type="button" id="radio-close-submit-btn" class="btn btn-ghost btn-sm">Close</button>
+          </div>
         </div>
         <form id="radio-submit-form" class="radio-submit-grid">
           <label class="radio-field">
@@ -147,14 +150,14 @@
       <!-- Featured #1 Community Crown Hero Card (hydrated live by app.js) -->
       <section id="radio-featured-hero" class="radio-featured-hero" aria-label="Featured #1 Community Track"></section>
 
-      <!-- SiriusXM-style Genre Station Dial -->
+      <!-- Genre Station Dial -->
       <div class="radio-section-label">
         <span>Live Genre Channels</span>
         <span>Select any station to filter &amp; stream</span>
       </div>
       <div id="radio-channels-dial" class="radio-channels-dial" role="tablist" aria-label="Apollo Radio Channels"></div>
 
-      <!-- Apple Music Liquid Glass Segmented Chart Bar -->
+      <!-- Liquid Glass Segmented Chart Bar -->
       <div class="radio-toolbar">
         <div class="radio-seg-control liku-suite-glass" role="tablist" aria-label="Chart ranking view">
           <button type="button" class="radio-seg-btn is-active" data-radio-tab="trending" role="tab" aria-selected="true">Trending</button>
@@ -322,8 +325,8 @@
     </div>
   </footer>
 
-  <script src="auth.js?v=20261227d" defer></script>
-  <script src="remix.js?v=20261227f" defer></script>
-  <script src="app.js?v=20261227f" defer></script>
+  <script src="auth.js?v=20261228a" defer></script>
+  <script src="remix.js?v=20261228a" defer></script>
+  <script src="app.js?v=20261228a" defer></script>
 </body>
 </html>

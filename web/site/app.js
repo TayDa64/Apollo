@@ -726,7 +726,7 @@
         const orig = modelPackBtn.textContent;
         modelPackBtn.disabled = true;
         modelPackBtn.textContent = "Authorizing Model Pack...";
-        setFeedback(portalFeedbackEl, "Validating license with LikuLabs R2 download endpoint...", "info");
+        setFeedback(portalFeedbackEl, "Validating license with LikuLabs download service...", "info");
 
         try {
           const endpoint = apiUrl("/v1/downloads/model-pack");
@@ -1245,7 +1245,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     Apollo Radio & Community Charts (Apple Music + SiriusXM Inspired)
+     Apollo Radio & Community Charts
      ------------------------------------------------------------------------ */
   function initApolloRadio() {
     if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
@@ -1298,7 +1298,15 @@
       return m + ":" + (r < 10 ? "0" : "") + r;
     }
 
-    function openLoginMenu() {
+    function openLoginMenu(opts) {
+      const activeAuth = window.LIKULABS_ACTIVE_AUTH;
+      if (activeAuth && typeof activeAuth.openAuthModal === "function") {
+        activeAuth.openAuthModal(opts || {
+          title: "Sign in to LikuLabs",
+          subtitle: "Sign in or create a free account to vote, remix, and publish tracks on Apollo Radio."
+        });
+        return;
+      }
       const suiteBtn = document.getElementById("liku-suite-menu-btn");
       const suitePop = document.getElementById("liku-suite-popover");
       const acctTab = document.getElementById("liku-suite-acct-tab");
@@ -1352,7 +1360,13 @@
           credentials: "include",
         });
         if (resp.status === 401) {
-          openLoginMenu();
+          openLoginMenu({
+            title: "Sign in to vote on Apollo Radio",
+            subtitle: "Create a free LikuLabs account or sign in — your vote will count right away.",
+            onAuthenticated: function () {
+              voteTrack(trackId);
+            }
+          });
           return;
         }
         if (resp.ok) {
@@ -1447,7 +1461,7 @@
         "</div>" +
         '<h2 class="radio-featured-title">' + esc(top.title) + "</h2>" +
         '<div style="font-size:0.9rem;font-weight:600;color:var(--text-secondary);">by ' + esc(top.creatorName) + "</div>" +
-        '<p class="radio-featured-notes">' + esc(top.notes || "Original Apollo creator submission streaming over R2.") + "</p>" +
+        '<p class="radio-featured-notes">' + esc(top.notes || "Original Apollo creator submission.") + "</p>" +
         '<div class="radio-featured-actions">' +
         '<button type="button" class="btn btn-primary btn-sm" id="radio-hero-play">' + (isPlaying ? "\u23F8 Pause #1 Track" : "\u25B6 Play #1 Track") + "</button>" +
         '<button type="button" class="btn btn-secondary btn-sm" id="radio-hero-remix">' + (top.hasStems || top.hasMidi ? "\u2699 Remix Stems &amp; MIDI" : "\u2699 Open Remix Studio") + "</button>" +
@@ -1665,7 +1679,7 @@
         const data = await res.json();
         tracks = data.tracks || [];
         if (metaEl) {
-          metaEl.textContent = "Live D1 \u00B7 " + tracks.length + " track" + (tracks.length === 1 ? "" : "s") + " ranked";
+          metaEl.textContent = "Live Charts \u00B7 " + tracks.length + " track" + (tracks.length === 1 ? "" : "s") + " ranked";
         }
         renderFeaturedHero();
         renderChart();
@@ -1712,40 +1726,72 @@
         if (submitToggle) submitToggle.setAttribute("aria-expanded", "false");
       });
     }
-    if (submitForm) {
-      submitForm.addEventListener("submit", async function (e) {
-        e.preventDefault();
-        if (submitStatus) submitStatus.textContent = "Uploading audio & artwork to Apollo R2...";
-        try {
-          const fd = new FormData(submitForm);
-          const res = await fetch(RADIO_API + "/v1/tracks", {
-            method: "POST",
-            credentials: "include",
-            body: fd,
+    const submitSigninBtn = document.getElementById("radio-submit-signin-btn");
+    function syncSubmitAuthButton() {
+      if (!submitSigninBtn) return;
+      const activeAuth = window.LIKULABS_ACTIVE_AUTH;
+      const st = activeAuth && typeof activeAuth.getState === "function" ? activeAuth.getState() : null;
+      submitSigninBtn.hidden = Boolean(st && st.authenticated);
+    }
+    if (submitSigninBtn) {
+      submitSigninBtn.addEventListener("click", function () {
+        openLoginMenu({
+          title: "Sign in to publish to Apollo Radio",
+          subtitle: "Sign in or create a free LikuLabs account — your upload form stays open and ready.",
+          onAuthenticated: syncSubmitAuthButton
+        });
+      });
+      if (window.LIKULABS_ACTIVE_AUTH && typeof window.LIKULABS_ACTIVE_AUTH.subscribe === "function") {
+        window.LIKULABS_ACTIVE_AUTH.subscribe(syncSubmitAuthButton);
+      }
+      syncSubmitAuthButton();
+    }
+
+    async function performTrackUpload() {
+      if (!submitForm) return;
+      if (submitStatus) submitStatus.textContent = "Uploading audio & artwork to Apollo Radio...";
+      try {
+        const fd = new FormData(submitForm);
+        const res = await fetch(RADIO_API + "/v1/tracks", {
+          method: "POST",
+          credentials: "include",
+          body: fd,
+        });
+        const data = await res.json().catch(function () { return {}; });
+        if (res.status === 401) {
+          if (submitStatus) submitStatus.textContent = "Please sign in or create an account to publish your track.";
+          openLoginMenu({
+            title: "Sign in to publish your track",
+            subtitle: "Sign in or create a free LikuLabs account — once signed in, we'll publish your track automatically.",
+            onAuthenticated: function () {
+              performTrackUpload();
+            }
           });
-          const data = await res.json().catch(function () { return {}; });
-          if (res.status === 401) {
-            if (submitStatus) submitStatus.textContent = "Sign in with your LikuLabs Account first to publish tracks.";
-            openLoginMenu();
-            return;
-          }
-          if (!res.ok) {
-            if (submitStatus) submitStatus.textContent = data.error || "Upload failed.";
-            return;
-          }
-          submitForm.reset();
-          if (submitStatus) submitStatus.textContent = "Published \"" + data.title + "\" to Apollo Radio! Switching to Rising chart...";
-          activeTab = "rising";
-          document.querySelectorAll("[data-radio-tab]").forEach(function (b) {
-            const act = b.dataset.radioTab === "rising";
-            b.classList.toggle("is-active", act);
-            b.setAttribute("aria-selected", String(act));
-          });
-          await loadChannels();
-          await loadChart();
-        } catch (_) {
-          if (submitStatus) submitStatus.textContent = "Could not reach Apollo Radio API.";
+          return;
         }
+        if (!res.ok) {
+          if (submitStatus) submitStatus.textContent = data.error || "Upload failed.";
+          return;
+        }
+        submitForm.reset();
+        if (submitStatus) submitStatus.textContent = "Published \"" + data.title + "\" to Apollo Radio! Switching to Rising chart...";
+        activeTab = "rising";
+        document.querySelectorAll("[data-radio-tab]").forEach(function (b) {
+          const act = b.dataset.radioTab === "rising";
+          b.classList.toggle("is-active", act);
+          b.setAttribute("aria-selected", String(act));
+        });
+        await loadChannels();
+        await loadChart();
+      } catch (_) {
+        if (submitStatus) submitStatus.textContent = "Could not reach Apollo Radio right now.";
+      }
+    }
+
+    if (submitForm) {
+      submitForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        performTrackUpload();
       });
     }
 

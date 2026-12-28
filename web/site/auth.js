@@ -307,11 +307,7 @@
       if (!state.providers[p]) {
         const label = p === "google" ? "Google" : "GitHub";
         state = Object.assign({}, state, {
-          message:
-            label +
-            " OAuth is wired on auth.likulabs.com and ready to activate once " +
-            label +
-            " client credentials are added to Cloudflare secrets. Use Email sign-in below right now.",
+          message: label + " sign-in isn't available right now. Please sign in with your email below.",
           messageTone: "info"
         });
         notify();
@@ -430,14 +426,29 @@
         }
 
         const isSignup = st.mode === "signup";
-        const googleTag = st.providers.google ? "" : '<span class="auth-provider-tag">Ready</span>';
-        const githubTag = st.providers.github ? "" : '<span class="auth-provider-tag">Ready</span>';
+        const hasGoogle = Boolean(st.providers && st.providers.google);
+        const hasGithub = Boolean(st.providers && st.providers.github);
+        const socialHtml =
+          hasGoogle || hasGithub
+            ? '<div class="auth-social-row">' +
+              (hasGoogle
+                ? '<button type="button" data-auth-oauth="google" class="auth-social-btn">' +
+                  GOOGLE_SVG +
+                  "<span>Continue with Google</span></button>"
+                : "") +
+              (hasGithub
+                ? '<button type="button" data-auth-oauth="github" class="auth-social-btn">' +
+                  GITHUB_SVG +
+                  "<span>Continue with GitHub</span></button>"
+                : "") +
+              '</div><div class="auth-divider"><span>or continue with email</span></div>'
+            : "";
 
         container.innerHTML =
           '<div class="setting-group">' +
           '<div class="setting-header">' +
           '<p class="setting-label">LikuLabs Account</p>' +
-          '<span class="setting-hint">Persists across all apps</span>' +
+          '<span class="setting-hint">Works across all LikuLabs apps</span>' +
           "</div>" +
           '<div class="segmented-control segmented-2" role="tablist" aria-label="Account mode">' +
           '<button type="button" data-auth-mode="signin" class="seg-btn' +
@@ -452,23 +463,11 @@
           '">Create Account</button>' +
           "</div>" +
           "</div>" +
-          '<div class="auth-social-row">' +
-          '<button type="button" data-auth-oauth="google" class="auth-social-btn">' +
-          GOOGLE_SVG +
-          "<span>Google</span>" +
-          googleTag +
-          "</button>" +
-          '<button type="button" data-auth-oauth="github" class="auth-social-btn">' +
-          GITHUB_SVG +
-          "<span>GitHub</span>" +
-          githubTag +
-          "</button>" +
-          "</div>" +
-          '<div class="auth-divider"><span>or continue with email</span></div>' +
+          socialHtml +
           msgHtml +
           '<form class="auth-form" data-auth-form>' +
           (isSignup
-            ? '<label class="auth-field"><span>Display Name</span><input type="text" name="displayName" class="auth-input" required minlength="2" maxlength="60" autocomplete="name" placeholder="Your name" /></label>'
+            ? '<label class="auth-field"><span>Display Name</span><input type="text" name="displayName" class="auth-input" required minlength="2" maxlength="60" autocomplete="name" placeholder="Your artist or display name" /></label>'
             : "") +
           '<label class="auth-field"><span>Email</span><input type="email" name="email" class="auth-input" required autocomplete="email" placeholder="you@example.com" /></label>' +
           '<label class="auth-field"><span>Password</span><input type="password" name="password" class="auth-input" required minlength="8" autocomplete="' +
@@ -482,8 +481,8 @@
           (st.busy
             ? "Connecting\u2026"
             : isSignup
-              ? "Create LikuLabs Account"
-              : "Sign In to LikuLabs") +
+              ? "Create Free LikuLabs Account"
+              : "Sign In") +
           "</button>" +
           "</form>" +
           '<div class="auth-footer-links">' +
@@ -528,6 +527,103 @@
       return () => listeners.delete(render);
     }
 
+    let modalEl = null;
+    let modalUnmount = null;
+    let modalSuccessCb = null;
+
+    function closeAuthModal() {
+      if (modalEl) {
+        modalEl.hidden = true;
+        if (document.body && document.body.classList) {
+          document.body.classList.remove("liku-auth-modal-open");
+        }
+      }
+      modalSuccessCb = null;
+    }
+
+    function openAuthModal(opts) {
+      if (typeof document === "undefined" || !document.body) return;
+      const options = opts || {};
+      if (options.mode === "signup" || options.mode === "signin") {
+        setMode(options.mode);
+      } else {
+        state = Object.assign({}, state, { message: "" });
+        notify();
+      }
+      modalSuccessCb = typeof options.onAuthenticated === "function" ? options.onAuthenticated : null;
+
+      if (state.authenticated && state.user) {
+        if (modalSuccessCb) {
+          const cb = modalSuccessCb;
+          modalSuccessCb = null;
+          cb(state.user);
+        }
+        return;
+      }
+
+      if (!modalEl) {
+        modalEl = document.createElement("div");
+        modalEl.id = "liku-auth-modal";
+        modalEl.className = "liku-auth-modal";
+        modalEl.setAttribute("role", "dialog");
+        modalEl.setAttribute("aria-modal", "true");
+        modalEl.setAttribute("aria-labelledby", "liku-auth-modal-title");
+        modalEl.innerHTML =
+          '<div class="liku-auth-modal-card">' +
+          '<div class="liku-auth-modal-head">' +
+          '<div>' +
+          '<h2 id="liku-auth-modal-title" class="liku-auth-modal-title">Sign in to LikuLabs</h2>' +
+          '<p id="liku-auth-modal-sub" class="liku-auth-modal-sub">One free account works across Apollo, Showoff, and CivicBrief.</p>' +
+          "</div>" +
+          '<button type="button" class="liku-auth-modal-close" data-auth-modal-close aria-label="Close sign in dialog">&times;</button>' +
+          "</div>" +
+          '<div class="liku-auth-modal-body" data-auth-modal-mount></div>' +
+          "</div>";
+        document.body.appendChild(modalEl);
+
+        const mountTarget = modalEl.querySelector("[data-auth-modal-mount]");
+        modalUnmount = mountPanel(mountTarget);
+
+        const closeBtn = modalEl.querySelector("[data-auth-modal-close]");
+        if (closeBtn) closeBtn.addEventListener("click", closeAuthModal);
+        modalEl.addEventListener("click", (e) => {
+          if (e.target === modalEl) closeAuthModal();
+        });
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && modalEl && !modalEl.hidden) {
+            e.preventDefault();
+            closeAuthModal();
+          }
+        });
+
+        listeners.add((st) => {
+          if (st.authenticated && st.user && modalEl && !modalEl.hidden) {
+            const cb = modalSuccessCb;
+            closeAuthModal();
+            if (typeof cb === "function") cb(st.user);
+          }
+        });
+      }
+
+      const titleEl = modalEl.querySelector("#liku-auth-modal-title");
+      const subEl = modalEl.querySelector("#liku-auth-modal-sub");
+      if (titleEl) titleEl.textContent = options.title || "Sign in to LikuLabs";
+      if (subEl) {
+        subEl.textContent =
+          options.subtitle ||
+          "Sign in or create a free account — one login works across Apollo, Showoff, and CivicBrief.";
+      }
+
+      modalEl.hidden = false;
+      if (document.body && document.body.classList) {
+        document.body.classList.add("liku-auth-modal-open");
+      }
+      const firstInput = modalEl.querySelector("input");
+      if (firstInput && typeof firstInput.focus === "function") {
+        setTimeout(() => firstInput.focus(), 40);
+      }
+    }
+
     return {
       authOrigin,
       getState: () => state,
@@ -542,7 +638,9 @@
       linkLicense,
       startOAuth,
       setMode,
-      mountPanel
+      mountPanel,
+      openAuthModal,
+      closeAuthModal
     };
   }
 

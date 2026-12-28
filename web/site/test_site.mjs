@@ -1418,3 +1418,27 @@ test("G23P5-01.2: remix.js SMF MIDI parser/encoder, key transposer, ZIP bundler,
   assert.equal(zipBytes[2], 0x03);
   assert.equal(zipBytes[3], 0x04);
 });
+
+test("G23P5-01.3: zero third-party streaming brand names or developer OAuth jargon, plus centered Sign-In modal in auth.js", () => {
+  const forbiddenPhrases = [
+    "siriusxm",
+    "apple music",
+    "cloudflare secrets",
+    "client credentials",
+    "oauth is wired"
+  ];
+  for (const full of walkFiles(SITE_DIR)) {
+    const ext = path.extname(full).toLowerCase();
+    if (![".html", ".js", ".css"].includes(ext)) continue;
+    const rel = path.relative(SITE_DIR, full).replace(/\\/g, "/");
+    if (rel === "test_site.mjs") continue;
+    const lower = fs.readFileSync(full, "utf8").toLowerCase();
+    for (const phrase of forbiddenPhrases) {
+      assert.equal(lower.includes(phrase), false, `Forbidden brand/jargon phrase "${phrase}" found in ${rel}`);
+    }
+  }
+
+  const authJs = readSiteFile("auth.js");
+  assert.ok(authJs.includes("openAuthModal"), "auth.js must provide centered openAuthModal dialog");
+  assert.ok(authJs.includes("hasGoogle || hasGithub"), "auth.js must only render social OAuth buttons when enabled");
+});

@@ -1342,12 +1342,17 @@
           const res = await fetch(RADIO_API + "/v1/tracks", { method: "POST", body: fd, credentials: "include" });
           const data = await res.json().catch(function () { return {}; });
           if (res.status === 401) {
-            if (els.pubStatus) els.pubStatus.textContent = "Sign in via LikuLabs \u25BE at the top-left to publish your remix!";
-            const suiteBtn = document.getElementById("liku-suite-menu-btn");
-            const suitePop = document.getElementById("liku-suite-popover");
-            const acctTab = document.getElementById("liku-suite-acct-tab");
-            if (suiteBtn && suitePop && suitePop.hidden) suiteBtn.click();
-            if (acctTab) acctTab.click();
+            if (els.pubStatus) els.pubStatus.textContent = "Please sign in or create an account to publish your remix.";
+            const activeAuth = window.LIKULABS_ACTIVE_AUTH;
+            if (activeAuth && typeof activeAuth.openAuthModal === "function") {
+              activeAuth.openAuthModal({
+                title: "Sign in to publish your remix",
+                subtitle: "Sign in or create a free LikuLabs account — your remix stays ready to publish.",
+                onAuthenticated: function () {
+                  if (els.pubStatus) els.pubStatus.textContent = "Signed in! Click Bounce & Publish Linked Remix to share your track.";
+                }
+              });
+            }
             return;
           }
           if (!res.ok) {
@@ -1373,9 +1378,9 @@
       if (els.pubForm) els.pubForm.hidden = true;
       if (els.pubStatus) els.pubStatus.textContent = "";
       if (els.title) els.title.textContent = "Loading Remix Kit\u2026";
-      if (els.sub) els.sub.textContent = "Fetching real FluidR3_GM stems & Standard MIDI file from Apollo R2\u2026";
+      if (els.sub) els.sub.textContent = "Loading studio stems & MIDI tracks\u2026";
       if (els.stemsHost) els.stemsHost.innerHTML = '<div class="wb-loading">Decoding studio stems &amp; MIDI tracks&hellip;</div>';
-      setStatus("Loading Remix Kit from radio-api.likulabs.com\u2026");
+      setStatus("Loading Remix Kit\u2026");
 
       try {
         const res = await fetch(RADIO_API + "/v1/tracks/" + encodeURIComponent(trackId) + "/kit", { credentials: "include" });

@@ -279,7 +279,7 @@ async function handleOAuthStart(
       request,
       env,
       {
-        error: `${provider} OAuth is not configured yet on auth.likulabs.com.`,
+        error: `${provider === "google" ? "Google" : "GitHub"} sign-in isn't available right now. Please sign in with email.`,
         provider,
         configured: false
       },

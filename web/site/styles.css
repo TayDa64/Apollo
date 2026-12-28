@@ -2427,7 +2427,7 @@ pre,
 }
 
 /* ==========================================================================
-   Apollo Radio & Community Charts (Elevated Apple Music + SiriusXM Hybrid)
+   Apollo Radio & Community Charts
    ========================================================================== */
 .radio-page-shell {
   padding: 36px 0 120px;
@@ -2442,7 +2442,7 @@ pre,
   margin-bottom: 24px;
 }
 
-/* Apple Music Editorial Featured #1 Hero Card */
+/* Featured #1 Hero Card */
 .radio-featured-hero {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
@@ -2522,7 +2522,7 @@ pre,
   color: var(--text-muted);
 }
 
-/* SiriusXM Horizontal Live Station Rail */
+/* Horizontal Live Station Rail */
 .radio-channels-dial {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
@@ -3618,4 +3618,222 @@ body.wb-open {
   .wb-pub-form {
     grid-template-columns: 1fr;
   }
+}
+
+
+/* ==========================================================================
+   Centered LikuLabs Liquid Glass Sign-In / Create Account Modal
+   ========================================================================== */
+body.liku-auth-modal-open {
+  overflow: hidden;
+}
+
+.liku-auth-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(12, 22, 20, 0.54);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.liku-auth-modal[hidden] {
+  display: none !important;
+}
+
+.liku-auth-modal-card {
+  width: min(420px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  border-radius: 24px;
+  padding: 22px 24px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 30px 72px -18px rgba(10, 22, 20, 0.44);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.liku-auth-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.liku-auth-modal-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.liku-auth-modal-sub {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.liku-auth-modal-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-recessed);
+  color: var(--text-primary);
+  font-size: 1.15rem;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.liku-auth-modal-close:hover {
+  border-color: var(--accent-emerald);
+  color: var(--accent-emerald-ink);
+}
+
+.liku-auth-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.liku-auth-modal-body .setting-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.liku-auth-modal-body .setting-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.liku-auth-modal-body .setting-label {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.liku-auth-modal-body .setting-hint {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.liku-auth-modal-body .segmented-control {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-recessed);
+}
+
+.liku-auth-modal-body .seg-btn {
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.liku-auth-modal-body .seg-btn.is-active {
+  background: var(--bg-elevated);
+  color: var(--accent-emerald-ink);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.liku-auth-modal-body .auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.liku-auth-modal-body .auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.liku-auth-modal-body .auth-input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-recessed);
+  color: var(--text-primary);
+  font-size: 0.88rem;
+}
+
+.liku-auth-modal-body .auth-feedback {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-hairline);
+}
+
+.liku-auth-modal-body .auth-feedback-error { color: var(--accent-coral-ink); }
+.liku-auth-modal-body .auth-feedback-success { color: var(--accent-emerald-ink); }
+
+.liku-auth-modal-body .auth-social-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.liku-auth-modal-body .auth-social-btn {
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-recessed);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.liku-auth-modal-body .auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.liku-auth-modal-body .auth-divider::before,
+.liku-auth-modal-body .auth-divider::after {
+  content: "";
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--border-hairline);
+}
+
+.liku-auth-modal-body .auth-footer-links {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  text-align: center;
+  font-size: 0.78rem;
 }
