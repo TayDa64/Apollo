@@ -1850,6 +1850,91 @@ if(WIN32)
 endif()
 
 # ==============================================================================
+# CTest Registration (All 12 Standalone Apollo*Tests Console Executables)
+# ==============================================================================
+enable_testing()
+
+# Resolve repository root as the default CTest working directory so relative
+# asset lookups (e.g. assets/soundfonts/FluidR3_GM.sf2) pass under CTest.
+# In a git worktree where gitignored assets (*.sf2) reside in the primary
+# checkout, fall back to the common repository root via .git/commondir.
+get_filename_component(APOLLO_TEST_WORKING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+if(NOT EXISTS "${APOLLO_TEST_WORKING_DIR}/assets/soundfonts/FluidR3_GM.sf2"
+   AND EXISTS "${APOLLO_TEST_WORKING_DIR}/.git"
+   AND NOT IS_DIRECTORY "${APOLLO_TEST_WORKING_DIR}/.git")
+    file(READ "${APOLLO_TEST_WORKING_DIR}/.git" APOLLO_GITDIR_LINE)
+    string(STRIP "${APOLLO_GITDIR_LINE}" APOLLO_GITDIR_LINE)
+    if(APOLLO_GITDIR_LINE MATCHES "^gitdir:[ \t]*(.+)$")
+        set(APOLLO_WORKTREE_GITDIR "${CMAKE_MATCH_1}")
+        if(NOT IS_ABSOLUTE "${APOLLO_WORKTREE_GITDIR}")
+            get_filename_component(APOLLO_WORKTREE_GITDIR "${APOLLO_TEST_WORKING_DIR}/${APOLLO_WORKTREE_GITDIR}" ABSOLUTE)
+        endif()
+        if(EXISTS "${APOLLO_WORKTREE_GITDIR}/commondir")
+            file(READ "${APOLLO_WORKTREE_GITDIR}/commondir" APOLLO_COMMONDIR_REL)
+            string(STRIP "${APOLLO_COMMONDIR_REL}" APOLLO_COMMONDIR_REL)
+            if(IS_ABSOLUTE "${APOLLO_COMMONDIR_REL}")
+                set(APOLLO_COMMON_GIT_DIR "${APOLLO_COMMONDIR_REL}")
+            else()
+                get_filename_component(APOLLO_COMMON_GIT_DIR "${APOLLO_WORKTREE_GITDIR}/${APOLLO_COMMONDIR_REL}" ABSOLUTE)
+            endif()
+            get_filename_component(APOLLO_COMMON_REPO_ROOT "${APOLLO_COMMON_GIT_DIR}/.." ABSOLUTE)
+            if(EXISTS "${APOLLO_COMMON_REPO_ROOT}/assets/soundfonts/FluidR3_GM.sf2")
+                set(APOLLO_TEST_WORKING_DIR "${APOLLO_COMMON_REPO_ROOT}")
+            endif()
+        endif()
+    endif()
+endif()
+
+add_test(NAME ApolloMpcHardwareTests
+    COMMAND $<TARGET_FILE:ApolloMpcHardwareTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloTonalBalanceTests
+    COMMAND $<TARGET_FILE:ApolloTonalBalanceTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloMpcSlice2ATests
+    COMMAND $<TARGET_FILE:ApolloMpcSlice2ATests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloMpcSlice2BTests
+    COMMAND $<TARGET_FILE:ApolloMpcSlice2BTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloAudioTrackTests
+    COMMAND $<TARGET_FILE:ApolloAudioTrackTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloAgentSlice1Tests
+    COMMAND $<TARGET_FILE:ApolloAgentSlice1Tests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloLifecycleAndLiveMixTests
+    COMMAND $<TARGET_FILE:ApolloLifecycleAndLiveMixTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloStemChop16PadsTests
+    COMMAND $<TARGET_FILE:ApolloStemChop16PadsTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloPerTrackKitsRecTests
+    COMMAND $<TARGET_FILE:ApolloPerTrackKitsRecTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloPianoRollUxTests
+    COMMAND $<TARGET_FILE:ApolloPianoRollUxTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloMidiClipRegionsTests
+    COMMAND $<TARGET_FILE:ApolloMidiClipRegionsTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloStudioMixerTests
+    COMMAND $<TARGET_FILE:ApolloStudioMixerTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+
+# ==============================================================================
 # Summary
 # ==============================================================================
 
@@ -1859,4 +1944,5 @@ message(STATUS "Version:     ${PROJECT_VERSION}")
 message(STATUS "JUCE:        ${JUCE_DIR}")
 message(STATUS "Build Type:  ${CMAKE_BUILD_TYPE}")
 message(STATUS "Platform:    ${CMAKE_SYSTEM_NAME}")
+message(STATUS "CTest CWD:   ${APOLLO_TEST_WORKING_DIR}")
 message(STATUS "")
