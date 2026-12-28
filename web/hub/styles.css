@@ -1497,7 +1497,7 @@ a {
 /* Unified Account Panel Controls */
 .auth-social-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px;
 }
 
@@ -2018,4 +2018,89 @@ a {
   transition-duration: 0.01ms !important;
   animation-duration: 0.01ms !important;
   scroll-behavior: auto !important;
+}
+
+/* ==========================================================================
+   Centered LikuLabs Liquid Glass Sign-In / Create Account Modal
+   ========================================================================== */
+body.liku-auth-modal-open {
+  overflow: hidden;
+}
+
+.liku-auth-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(17, 24, 39, 0.48);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.liku-auth-modal[hidden] {
+  display: none !important;
+}
+
+.liku-auth-modal-card {
+  width: min(420px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  border-radius: 24px;
+  padding: 22px 24px;
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 30px 72px -18px rgba(15, 23, 42, 0.36);
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.liku-auth-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.liku-auth-modal-title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+}
+
+.liku-auth-modal-sub {
+  margin: 4px 0 0;
+  font-size: 0.82rem;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.liku-auth-modal-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-recessed);
+  color: var(--ink-primary);
+  font-size: 1.15rem;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.liku-auth-modal-close:hover {
+  border-color: var(--app-tint-border);
+  color: var(--app-ink);
+}
+
+.liku-auth-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }

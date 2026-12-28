@@ -96,8 +96,54 @@
     '<path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.55-1.14-4.55-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/>' +
     "</svg>";
 
+  const AUTH_ERROR_MESSAGES = {
+    cancelled: {
+      message: "Sign-in was cancelled. You can try again or sign in with email.",
+      tone: "info"
+    },
+    oauth_state_invalid: {
+      message: "That sign-in session expired. Please try again.",
+      tone: "error"
+    },
+    oauth_email_unverified: {
+      message: "Your social account needs a verified email address to sign in.",
+      tone: "error"
+    },
+    oauth_unavailable: {
+      message: "Social sign-in isn't available right now. Please sign in with email.",
+      tone: "info"
+    },
+    oauth_failed: {
+      message: "Could not complete social sign-in. Please try again or sign in with email.",
+      tone: "error"
+    }
+  };
+
+  function consumeOAuthErrorFromUrl() {
+    try {
+      if (typeof window === "undefined" || !window.location || !window.location.search) return null;
+      const params = new URLSearchParams(window.location.search);
+      const code = String(params.get("auth_error") || "").trim().toLowerCase();
+      if (!code) return null;
+      const mapped = AUTH_ERROR_MESSAGES[code] || AUTH_ERROR_MESSAGES.oauth_failed;
+      params.delete("auth_error");
+      if (window.history && typeof window.history.replaceState === "function") {
+        const nextQuery = params.toString();
+        const nextUrl =
+          (window.location.pathname || "/") +
+          (nextQuery ? "?" + nextQuery : "") +
+          (window.location.hash || "");
+        window.history.replaceState(null, "", nextUrl);
+      }
+      return mapped;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function createAuthClient(config) {
     const authOrigin = (config && config.authOrigin) || DEFAULT_AUTH_ORIGIN;
+    const initialOAuthError = consumeOAuthErrorFromUrl();
     let state = {
       loaded: false,
       reachable: true,
@@ -107,8 +153,8 @@
       providers: { email: true, google: false, github: false },
       mode: "signin",
       busy: false,
-      message: "",
-      messageTone: "info"
+      message: initialOAuthError ? initialOAuthError.message : "",
+      messageTone: initialOAuthError ? initialOAuthError.tone : "info"
     };
     const listeners = new Set();
 
@@ -546,9 +592,12 @@
       const options = opts || {};
       if (options.mode === "signup" || options.mode === "signin") {
         setMode(options.mode);
-      } else {
+      } else if (!options.preserveMessage) {
         state = Object.assign({}, state, { message: "" });
         notify();
+      }
+      if (!state.loaded) {
+        refreshSession();
       }
       modalSuccessCb = typeof options.onAuthenticated === "function" ? options.onAuthenticated : null;
 
@@ -624,6 +673,20 @@
       }
     }
 
+    if (initialOAuthError && typeof document !== "undefined") {
+      const surfaceError = () => {
+        if (!state.authenticated && state.message) {
+          openAuthModal({ preserveMessage: true });
+        }
+      };
+      if (document.body) {
+        if (typeof queueMicrotask === "function") queueMicrotask(surfaceError);
+        else surfaceError();
+      } else if (typeof document.addEventListener === "function") {
+        document.addEventListener("DOMContentLoaded", surfaceError, { once: true });
+      }
+    }
+
     return {
       authOrigin,
       getState: () => state,
@@ -650,7 +713,8 @@
       createAuthClient,
       readSharedTheme,
       writeSharedTheme,
-      initialsFor
+      initialsFor,
+      AUTH_ERROR_MESSAGES
     };
   }
 })();

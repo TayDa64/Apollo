@@ -176,10 +176,33 @@ test("HUB-05: real Apollo audio stems & PNG screenshots pass binary integrity ch
   }
 });
 
-test("HUB-06: auth.js compiles cleanly and exposes cross-subdomain auth & theme helpers", () => {
+test("HUB-06: auth.js compiles cleanly, toggles OAuth buttons by provider availability, and handles auth_error cleanly", async () => {
   const authJs = readHubFile("auth.js");
+  const stylesCss = readHubFile("styles.css");
+  assert.ok(stylesCss.includes(".liku-auth-modal"), "hub styles.css must style centered .liku-auth-modal");
+
+  let replacedUrl = null;
+  let mockProviders = { email: true, google: false, github: false };
   const script = new vm.Script(authJs, { filename: "web/hub/auth.js" });
-  const sandbox = { window: { location: { hostname: "www.likulabs.com" } }, document: { cookie: "" } };
+  const sandbox = {
+    URLSearchParams,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { authenticated: false, user: null, licenses: [], providers: mockProviders };
+      }
+    }),
+    window: {
+      location: { hostname: "www.likulabs.com", pathname: "/", search: "?auth_error=cancelled", hash: "#apollo" },
+      history: {
+        replaceState(_s, _t, nextUrl) {
+          replacedUrl = nextUrl;
+        }
+      }
+    },
+    document: { cookie: "" }
+  };
   script.runInNewContext(sandbox);
 
   const auth = sandbox.window.LIKULABS_AUTH;
@@ -189,8 +212,23 @@ test("HUB-06: auth.js compiles cleanly and exposes cross-subdomain auth & theme 
   const client = auth.createAuthClient();
   assert.equal(client.getState().authenticated, false);
   assert.equal(typeof client.openAuthModal, "function");
+  assert.match(client.getState().message, /cancelled/i);
+  assert.equal(replacedUrl, "/#apollo");
   assert.equal(authJs.toLowerCase().includes("cloudflare secrets"), false);
   assert.equal(authJs.toLowerCase().includes("oauth is wired"), false);
+
+  const container = { innerHTML: "", querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+  client.mountPanel(container);
+  await client.refreshSession();
+  assert.equal(container.innerHTML.includes('data-auth-oauth="google"'), false);
+  assert.equal(container.innerHTML.includes('data-auth-oauth="github"'), false);
+
+  mockProviders = { email: true, google: true, github: true };
+  await client.refreshSession();
+  assert.equal(container.innerHTML.includes('data-auth-oauth="google"'), true);
+  assert.equal(container.innerHTML.includes('data-auth-oauth="github"'), true);
+  assert.equal(container.innerHTML.includes("Continue with Google"), true);
+  assert.equal(container.innerHTML.includes("Continue with GitHub"), true);
 });
 
 test("HUB-07: overflow detection enables infinite-carousel arrows and updates state cleanly in mock DOM", () => {

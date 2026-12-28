@@ -110,6 +110,10 @@ function getCookieDomain(env: AuthEnv): string | undefined {
   return d || undefined;
 }
 
+function trimmedSecret(value: string | undefined): string {
+  return (value || "").trim();
+}
+
 function getProviderAvailability(env: AuthEnv): {
   email: boolean;
   google: boolean;
@@ -117,8 +121,8 @@ function getProviderAvailability(env: AuthEnv): {
 } {
   return {
     email: true,
-    google: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
-    github: Boolean(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET)
+    google: Boolean(trimmedSecret(env.GOOGLE_CLIENT_ID) && trimmedSecret(env.GOOGLE_CLIENT_SECRET)),
+    github: Boolean(trimmedSecret(env.GITHUB_CLIENT_ID) && trimmedSecret(env.GITHUB_CLIENT_SECRET))
   };
 }
 
@@ -129,16 +133,35 @@ export function sanitizeReturnUrl(raw: string | null, env: AuthEnv): string {
     const parsed = new URL(raw);
     if (parsed.protocol !== "https:") return fallback;
     const host = parsed.hostname.toLowerCase();
-    if (host === "likulabs.com" || host.endsWith(".likulabs.com")) {
-      return parsed.toString();
+    const allowed =
+      host === "likulabs.com" ||
+      host.endsWith(".likulabs.com") ||
+      getAllowedOrigins(env).has(parsed.origin);
+    if (!allowed) return fallback;
+    if (parsed.searchParams.has("auth_error")) {
+      parsed.searchParams.delete("auth_error");
     }
-    if (getAllowedOrigins(env).has(parsed.origin)) {
-      return parsed.toString();
-    }
-    return fallback;
+    return parsed.toString();
   } catch {
     return fallback;
   }
+}
+
+function redirectWithOAuthError(
+  returnTo: string | null,
+  errorCode: "cancelled" | "oauth_state_invalid" | "oauth_email_unverified" | "oauth_failed" | "oauth_unavailable",
+  env: AuthEnv
+): Response {
+  const safeUrl = new URL(sanitizeReturnUrl(returnTo, env));
+  safeUrl.searchParams.set("auth_error", errorCode);
+  const headers = new Headers();
+  headers.set("Location", safeUrl.toString());
+  headers.set("Cache-Control", "no-store");
+  headers.append(
+    "Set-Cookie",
+    buildCookie(OAUTH_TX_COOKIE_NAME, "", { maxAge: 0, sameSite: "Lax" })
+  );
+  return new Response(null, { status: 302, headers });
 }
 
 function isValidEmail(email: string): boolean {
@@ -313,7 +336,7 @@ async function handleOAuthStart(
   let authorizeUrl: URL;
   if (provider === "google") {
     authorizeUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-    authorizeUrl.searchParams.set("client_id", env.GOOGLE_CLIENT_ID || "");
+    authorizeUrl.searchParams.set("client_id", trimmedSecret(env.GOOGLE_CLIENT_ID));
     authorizeUrl.searchParams.set("redirect_uri", redirectUri);
     authorizeUrl.searchParams.set("response_type", "code");
     authorizeUrl.searchParams.set("scope", "openid email profile");
@@ -323,10 +346,12 @@ async function handleOAuthStart(
     authorizeUrl.searchParams.set("prompt", "select_account");
   } else {
     authorizeUrl = new URL("https://github.com/login/oauth/authorize");
-    authorizeUrl.searchParams.set("client_id", env.GITHUB_CLIENT_ID || "");
+    authorizeUrl.searchParams.set("client_id", trimmedSecret(env.GITHUB_CLIENT_ID));
     authorizeUrl.searchParams.set("redirect_uri", redirectUri);
     authorizeUrl.searchParams.set("scope", "read:user user:email");
     authorizeUrl.searchParams.set("state", state);
+    authorizeUrl.searchParams.set("code_challenge", challenge);
+    authorizeUrl.searchParams.set("code_challenge_method", "S256");
   }
 
   const headers = new Headers();
@@ -342,34 +367,49 @@ async function handleOAuthStart(
   return new Response(null, { status: 302, headers });
 }
 
+type OAuthProfileResult =
+  | {
+      ok: true;
+      profile: {
+        providerUserId: string;
+        email: string;
+        displayName: string;
+        avatarUrl: string | null;
+      };
+    }
+  | {
+      ok: false;
+      errorCode: "oauth_email_unverified" | "oauth_failed";
+    };
+
 async function exchangeOAuthProfile(
   provider: "google" | "github",
   code: string,
   verifier: string,
   redirectUri: string,
   env: AuthEnv
-): Promise<{ providerUserId: string; email: string; displayName: string; avatarUrl: string | null } | null> {
+): Promise<OAuthProfileResult> {
   if (provider === "google") {
     const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         code,
-        client_id: env.GOOGLE_CLIENT_ID || "",
-        client_secret: env.GOOGLE_CLIENT_SECRET || "",
+        client_id: trimmedSecret(env.GOOGLE_CLIENT_ID),
+        client_secret: trimmedSecret(env.GOOGLE_CLIENT_SECRET),
         redirect_uri: redirectUri,
         grant_type: "authorization_code",
         code_verifier: verifier
       })
     });
-    if (!tokenResp.ok) return null;
+    if (!tokenResp.ok) return { ok: false, errorCode: "oauth_failed" };
     const tokenJson = (await tokenResp.json()) as { access_token?: string };
-    if (!tokenJson.access_token) return null;
+    if (!tokenJson.access_token) return { ok: false, errorCode: "oauth_failed" };
 
     const infoResp = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
       headers: { Authorization: `Bearer ${tokenJson.access_token}` }
     });
-    if (!infoResp.ok) return null;
+    if (!infoResp.ok) return { ok: false, errorCode: "oauth_failed" };
     const info = (await infoResp.json()) as {
       sub?: string;
       email?: string;
@@ -377,16 +417,24 @@ async function exchangeOAuthProfile(
       name?: string;
       picture?: string;
     };
-    if (!info.sub || !info.email || info.email_verified === false) return null;
+    if (!info.sub) return { ok: false, errorCode: "oauth_failed" };
+    if (!info.email || info.email_verified !== true) {
+      return { ok: false, errorCode: "oauth_email_unverified" };
+    }
+    const email = info.email.trim().toLowerCase();
+    if (!isValidEmail(email)) return { ok: false, errorCode: "oauth_email_unverified" };
     return {
-      providerUserId: String(info.sub),
-      email: info.email.trim().toLowerCase(),
-      displayName: (info.name || info.email.split("@")[0]).trim().slice(0, 60),
-      avatarUrl: info.picture || null
+      ok: true,
+      profile: {
+        providerUserId: String(info.sub),
+        email,
+        displayName: (info.name || email.split("@")[0]).trim().slice(0, 60),
+        avatarUrl: info.picture || null
+      }
     };
   }
 
-  // GitHub OAuth
+  // GitHub OAuth (with PKCE S256 + strict verified email requirement)
   const tokenResp = await fetch("https://github.com/login/oauth/access_token", {
     method: "POST",
     headers: {
@@ -395,14 +443,15 @@ async function exchangeOAuthProfile(
     },
     body: new URLSearchParams({
       code,
-      client_id: env.GITHUB_CLIENT_ID || "",
-      client_secret: env.GITHUB_CLIENT_SECRET || "",
-      redirect_uri: redirectUri
+      client_id: trimmedSecret(env.GITHUB_CLIENT_ID),
+      client_secret: trimmedSecret(env.GITHUB_CLIENT_SECRET),
+      redirect_uri: redirectUri,
+      code_verifier: verifier
     })
   });
-  if (!tokenResp.ok) return null;
+  if (!tokenResp.ok) return { ok: false, errorCode: "oauth_failed" };
   const tokenJson = (await tokenResp.json()) as { access_token?: string };
-  if (!tokenJson.access_token) return null;
+  if (!tokenJson.access_token) return { ok: false, errorCode: "oauth_failed" };
 
   const ghHeaders = {
     Authorization: `Bearer ${tokenJson.access_token}`,
@@ -413,7 +462,7 @@ async function exchangeOAuthProfile(
     fetch("https://api.github.com/user", { headers: ghHeaders }),
     fetch("https://api.github.com/user/emails", { headers: ghHeaders })
   ]);
-  if (!userResp.ok) return null;
+  if (!userResp.ok) return { ok: false, errorCode: "oauth_failed" };
   const ghUser = (await userResp.json()) as {
     id?: number;
     login?: string;
@@ -421,22 +470,36 @@ async function exchangeOAuthProfile(
     email?: string;
     avatar_url?: string;
   };
-  let email = ghUser.email ? ghUser.email.trim().toLowerCase() : "";
+  if (!ghUser.id) return { ok: false, errorCode: "oauth_failed" };
+
+  // Security: NEVER trust unverified public ghUser.email; require verified entry from /user/emails
+  let verifiedEmail = "";
   if (emailsResp.ok) {
     const emails = (await emailsResp.json()) as Array<{
-      email: string;
-      primary: boolean;
-      verified: boolean;
+      email?: string;
+      primary?: boolean;
+      verified?: boolean;
     }>;
-    const primaryVerified = emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified);
-    if (primaryVerified) email = primaryVerified.email.trim().toLowerCase();
+    if (Array.isArray(emails)) {
+      const primaryVerified =
+        emails.find((e) => e && e.primary === true && e.verified === true && typeof e.email === "string") ||
+        emails.find((e) => e && e.verified === true && typeof e.email === "string");
+      if (primaryVerified && primaryVerified.email) {
+        verifiedEmail = primaryVerified.email.trim().toLowerCase();
+      }
+    }
   }
-  if (!ghUser.id || !email) return null;
+  if (!verifiedEmail || !isValidEmail(verifiedEmail)) {
+    return { ok: false, errorCode: "oauth_email_unverified" };
+  }
   return {
-    providerUserId: String(ghUser.id),
-    email,
-    displayName: (ghUser.name || ghUser.login || email.split("@")[0]).trim().slice(0, 60),
-    avatarUrl: ghUser.avatar_url || null
+    ok: true,
+    profile: {
+      providerUserId: String(ghUser.id),
+      email: verifiedEmail,
+      displayName: (ghUser.name || ghUser.login || verifiedEmail.split("@")[0]).trim().slice(0, 60),
+      avatarUrl: ghUser.avatar_url || null
+    }
   };
 }
 
@@ -446,35 +509,40 @@ async function handleOAuthCallback(
   provider: "google" | "github"
 ): Promise<Response> {
   const secret = env.AUTH_COOKIE_SECRET;
-  const fallback = env.DEFAULT_RETURN_URL || "https://www.likulabs.com/";
-  if (!secret) {
-    return Response.redirect(fallback, 302);
+  const availability = getProviderAvailability(env);
+  if (!secret || !availability[provider]) {
+    return redirectWithOAuthError(null, "oauth_unavailable", env);
   }
 
   const url = new URL(request.url);
-  const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
   const cookies = parseCookies(request);
   const rawTx = cookies[OAUTH_TX_COOKIE_NAME];
-  if (!code || !state || !rawTx) {
-    return Response.redirect(fallback, 302);
+  const tx = rawTx ? await verifySignedPayload<OAuthTxPayload>(rawTx, secret) : null;
+  const safeReturnTo = tx && tx.provider === provider ? tx.returnTo : null;
+
+  const oauthError = url.searchParams.get("error");
+  if (oauthError) {
+    const code = oauthError === "access_denied" ? "cancelled" : "oauth_failed";
+    return redirectWithOAuthError(safeReturnTo, code, env);
   }
 
-  const tx = await verifySignedPayload<OAuthTxPayload>(rawTx, secret);
-  if (!tx || tx.provider !== provider || tx.exp <= Date.now()) {
-    return Response.redirect(fallback, 302);
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
+  if (!code || !state || !tx || tx.provider !== provider || tx.exp <= Date.now()) {
+    return redirectWithOAuthError(safeReturnTo, "oauth_state_invalid", env);
   }
   const stateOk = await constantTimeEqual(state, tx.state);
   if (!stateOk) {
-    return Response.redirect(fallback, 302);
+    return redirectWithOAuthError(tx.returnTo, "oauth_state_invalid", env);
   }
 
   const authOrigin = env.AUTH_ORIGIN || url.origin;
   const redirectUri = `${authOrigin}/v1/auth/oauth/${provider}/callback`;
-  const profile = await exchangeOAuthProfile(provider, code, tx.verifier, redirectUri, env);
-  if (!profile) {
-    return Response.redirect(tx.returnTo || fallback, 302);
+  const profileResult = await exchangeOAuthProfile(provider, code, tx.verifier, redirectUri, env);
+  if (!profileResult.ok) {
+    return redirectWithOAuthError(tx.returnTo, profileResult.errorCode, env);
   }
+  const profile = profileResult.profile;
 
   const now = new Date().toISOString();
   const existingIdentity = await env.AUTH_DB.prepare(

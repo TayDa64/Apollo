@@ -1441,4 +1441,5 @@ test("G23P5-01.3: zero third-party streaming brand names or developer OAuth jarg
   const authJs = readSiteFile("auth.js");
   assert.ok(authJs.includes("openAuthModal"), "auth.js must provide centered openAuthModal dialog");
   assert.ok(authJs.includes("hasGoogle || hasGithub"), "auth.js must only render social OAuth buttons when enabled");
+  assert.ok(authJs.includes("consumeOAuthErrorFromUrl"), "auth.js must parse and strip ?auth_error= redirects cleanly");
 });
