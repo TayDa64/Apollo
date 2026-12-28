@@ -58,7 +58,7 @@
           <div class="docs-hero-badges">
             <span class="pill pill-emerald">
               <span class="led-dot led-emerald" aria-hidden="true"></span>
-              Apollo Desktop Manual &middot; <span data-release-version>v1.0.0</span>
+              Apollo Desktop Manual &middot; <span data-release-version>v1.0.1</span>
             </span>
             <span class="pill pill-cyan">Windows 10 / 11 64-Bit</span>
           </div>
@@ -75,18 +75,18 @@
           </div>
         </div>
 
-        <aside class="docs-hero-spec-card" aria-label="Verified v1.0.0 release specs">
+        <aside class="docs-hero-spec-card" aria-label="Verified v1.0.1 release specs">
           <div class="docs-hero-spec-title">
             <span>Verified Release Specs</span>
-            <span data-release-version>v1.0.0</span>
+            <span data-release-version>v1.0.1</span>
           </div>
           <div class="docs-spec-kv">
             <span>Bundle 1 Core Download</span>
-            <strong class="accent-emerald" data-core-size>162 MB</strong>
+            <strong class="accent-emerald" data-core-size>163 MB</strong>
           </div>
           <div class="docs-spec-kv">
             <span>Bundle 1 Installed Footprint</span>
-            <strong data-core-installed-size>350 MB</strong>
+            <strong data-core-installed-size>354 MB</strong>
           </div>
           <div class="docs-spec-kv">
             <span>Bundle 2 Offline Model Pack</span>
@@ -145,7 +145,7 @@
                 <span>Studio Resources</span>
               </div>
               <ul class="docs-rail-links">
-                <li><a href="https://api.likulabs.com/v1/downloads/core" data-core-download>Download Core (<span data-core-size>162 MB</span>)</a></li>
+                <li><a href="https://api.likulabs.com/v1/downloads/core" data-core-download>Download Core (<span data-core-size>163 MB</span>)</a></li>
                 <li><a href="manifest.json" data-manifest-link>SHA-256 Release Manifest</a></li>
                 <li><a href="success.html">License Activation Portal</a></li>
                 <li><a href="support.html">Support &amp; Stripe Billing Portal</a></li>
@@ -176,8 +176,8 @@
               <p>
                 Apollo splits its footprint into two clean bundles so you never have to download gigabytes of neural
                 weights just to open the DAW. <strong>Bundle 1 (Apollo Core)</strong> is a self-contained
-                <strong data-core-size>162 MB</strong> download (<code>169,975,168</code> bytes) that expands to
-                <strong data-core-installed-size>350 MB</strong> installed (<code>366,540,982</code> bytes) &mdash;
+                <strong data-core-size>163 MB</strong> download (<code>171,051,456</code> bytes) that expands to
+                <strong data-core-installed-size>354 MB</strong> installed (<code>371,060,824</code> bytes) &mdash;
                 bundling <code>Apollo.exe</code>, a clean portable Python 3.13 backend, FluidSynth,
                 <code>FluidR3_GM.sf2</code>, native synth &amp; DSP FX engines, and pad-kit tooling. The optional
                 <strong>Bundle 2 (Offline AI Model Pack)</strong> adds <strong data-model-pack-size>12.7 GB</strong>
@@ -198,7 +198,7 @@
                   <tbody>
                     <tr>
                       <td><strong>Download / Disk</strong></td>
-                      <td><strong>162 MB</strong> installer (<code>169,975,168</code> B) / <strong>350 MB</strong> installed (<code>366,540,982</code> B)</td>
+                      <td><strong>163 MB</strong> installer (<code>171,051,456</code> B) / <strong>354 MB</strong> installed (<code>371,060,824</code> B)</td>
                       <td><strong>12.7 GB</strong> archive (<code>13,597,961,601</code> B; <code>ace-step-v1</code> ~7.9 GB + <code>Gemma 4</code> ~5.1 GB) / <strong>20 GB free SSD</strong> recommended</td>
                     </tr>
                     <tr>
@@ -233,11 +233,11 @@
                 <li class="tutorial-step">
                   <span class="tutorial-step-num">1</span>
                   <div class="tutorial-step-body">
-                    <h4 class="tutorial-step-title">Download <code data-core-filename>ApolloSetup-v1.0.0.exe</code></h4>
+                    <h4 class="tutorial-step-title">Download <code data-core-filename>ApolloSetup-v1.0.1.exe</code></h4>
                     <p>
                       Grab the official Bundle 1 installer directly from the LikuLabs CDN via the
                       <a href="https://api.likulabs.com/v1/downloads/core" data-core-download>Core Download link</a>
-                      (<span data-core-size>162 MB</span>). No account or credit card is needed.
+                      (<span data-core-size>163 MB</span>). No account or credit card is needed.
                     </p>
                   </div>
                 </li>
@@ -258,15 +258,15 @@
                   <span class="code-console-label">PowerShell &mdash; Verify Bundle 1 Installer SHA-256</span>
                   <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-core-hash-cmd">Copy</button>
                 </div>
-                <pre><code id="docs-core-hash-cmd" data-hash-cmd>Get-FileHash .\ApolloSetup-v1.0.0.exe -Algorithm SHA256</code></pre>
+                <pre><code id="docs-core-hash-cmd" data-hash-cmd>Get-FileHash .\ApolloSetup-v1.0.1.exe -Algorithm SHA256</code></pre>
               </div>
 
               <div class="hash-box">
                 <div>
                   <div style="font-size: 0.68rem; color: var(--text-muted); text-transform: uppercase;">
-                    Expected v1.0.0 SHA-256 (<span data-manifest-status>Live /v1/manifest</span>)
+                    Expected v1.0.1 SHA-256 (<span data-manifest-status>Live /v1/manifest</span>)
                   </div>
-                  <code id="docs-core-sha256-val" data-core-sha256>a7fb0cd0ce3199525e9c38d1c3cd98a4a117213126f990074948178ce85bfd7d</code>
+                  <code id="docs-core-sha256-val" data-core-sha256>55c1bc762ee87f8a8dc2c8b6b3176a5839dec5983795324215b98aeac0fbfba0</code>
                 </div>
                 <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#docs-core-sha256-val">Copy Hash</button>
               </div>
@@ -277,7 +277,7 @@
                   <div class="tutorial-step-body">
                     <h4 class="tutorial-step-title">Complete Zero-Admin Per-User Setup</h4>
                     <p>
-                      Run <code>ApolloSetup-v1.0.0.exe</code>. The Inno Setup wizard defaults to a
+                      Run <code>ApolloSetup-v1.0.1.exe</code>. The Inno Setup wizard defaults to a
                       <strong>per-user install</strong> (<code>PrivilegesRequired=lowest</code>, installing into
                       <code>%LOCALAPPDATA%\Programs\LikuLabs\Apollo</code>) so no Windows UAC administrator prompt is
                       required. You may optionally choose desktop shortcut creation and <code>.apollo</code> file
@@ -307,7 +307,7 @@
               <div class="docs-callout docs-callout-amber" role="note">
                 <div class="docs-callout-title">Windows Defender SmartScreen Guide</div>
                 <p>
-                  Because Apollo v1.0.0 is an independent LikuLabs release, Microsoft Defender SmartScreen may display
+                  Because Apollo v1.0.1 is an independent LikuLabs release, Microsoft Defender SmartScreen may display
                   a blue <em>&ldquo;Windows protected your PC&rdquo;</em> screen on first launch while signing
                   reputation builds. After confirming your <code>Get-FileHash</code> output matches
                   <a href="manifest.json" data-manifest-link>manifest.json</a>, click <strong>More info</strong> and
@@ -1119,7 +1119,7 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                     <p>
                       Open <span class="ui-label">Settings</span> &rarr; <span class="ui-label">Providers &amp; Auth</span>
                       and look at the bottom row of the <strong>Apollo Plan, API Credits &amp; Sponsors</strong> card
-                      (default readout: <code>Apollo v1.0.0 - Up to date</code>). Click
+                      (default readout: <code>Apollo v1.0.1 - Up to date</code>). Click
                       <span class="ui-label">Check Updates</span> to query our live HTTPS manifest endpoint
                       (<code>https://api.likulabs.com/v1/manifest</code>). Apollo also runs a
                       lightweight silent startup version check in standalone desktop builds.
@@ -1405,7 +1405,7 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                 <details class="faq-item" open>
                   <summary>What is the difference between Core, Pro, and Founder&rsquo;s Holiday Lifetime?</summary>
                   <div class="faq-answer">
-                    <strong>Apollo Core ($0)</strong> is the complete 162 MB DAW with local, ACP, and BYOK support plus
+                    <strong>Apollo Core ($0)</strong> is the complete 163 MB DAW with local, ACP, and BYOK support plus
                     non-intrusive music-creator sponsor cards during generation waits. <strong>Apollo Pro ($9/mo or $79/yr)</strong>
                     removes all sponsors and unlocks the ~12.7 GB Bundle 2 Offline AI Model Pack across 3 PCs.
                     <strong>Founder&rsquo;s Holiday Pro Lifetime ($99 one-time)</strong> grants permanent v1 Pro Desktop,
@@ -1445,7 +1445,7 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                 <details class="faq-item">
                   <summary>Do I need a dedicated GPU to run Apollo?</summary>
                   <div class="faq-answer">
-                    No for Bundle 1. Apollo Core (162 MB download, 8 GB RAM min / 16 GB rec.) runs smoothly on integrated or
+                    No for Bundle 1. Apollo Core (163 MB download, 8 GB RAM min / 16 GB rec.) runs smoothly on integrated or
                     discrete graphics with ACP CLI or BYOK Producer Agent support. For Bundle 2&rsquo;s local
                     <strong>ACE-Step v1</strong> neural stem synthesis and <strong>Gemma 4</strong> weights (~12.7 GB), we
                     recommend an <strong>NVIDIA RTX GPU with 8 GB VRAM minimum</strong> (<strong>RTX 3080 with 10&ndash;12+ GB VRAM
@@ -1471,8 +1471,8 @@ Expand-Archive -Path .\Apollo-Offline-Models-v1.0.0.zip -DestinationPath "$env:U
                 <details class="faq-item">
                   <summary>How much disk space do I need for Apollo Core vs. the Offline Model Pack?</summary>
                   <div class="faq-answer">
-                    <strong>Apollo Core (Bundle 1)</strong> is a <strong>162 MB</strong> download and requires
-                    <strong>350 MB</strong> installed disk space. The optional <strong>Bundle 2 Offline AI Model Pack</strong>
+                    <strong>Apollo Core (Bundle 1)</strong> is a <strong>163 MB</strong> download and requires
+                    <strong>354 MB</strong> installed disk space. The optional <strong>Bundle 2 Offline AI Model Pack</strong>
                     is an additional <strong>12.7 GB</strong> resumable CDN download (<code>ace-step-v1</code> 7.9 GB +
                     <code>Gemma 4</code> 5.1 GB) with <strong>20 GB SSD</strong> free space recommended.
                   </div>

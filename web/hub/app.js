@@ -80,7 +80,7 @@
       name: "Apollo",
       shortLabel: "Apollo",
       tagline: "Local-First Neural DAW",
-      status: "Live \u00B7 v1.0.0",
+      status: "Live \u00B7 v1.0.1",
       statusGlyph: "\u25CF",
       domain: "apollo.likulabs.com",
       subdomainUrl: "https://apollo.likulabs.com",
@@ -136,7 +136,7 @@
       heroBody:
         "Native C++/JUCE studio architecture combining multi-track Arrange & Mixer, 16-Pad Live Sampler, a 5-engine synth suite, local Gemma 4 Producer Agent, and on-device ACE-Step neural stems \u2014 audition real Apollo stems and inspect the studio below.",
       primaryCta: { label: "Visit apollo.likulabs.com \u2192", href: "https://apollo.likulabs.com" },
-      secondaryCta: { label: "Download Core (Free \u00B7 162 MB)", href: DEFAULT_CORE_DOWNLOAD_URL, id: "apollo-core-cta" }
+      secondaryCta: { label: "Download Core (Free \u00B7 163 MB)", href: DEFAULT_CORE_DOWNLOAD_URL, id: "apollo-core-cta" }
     },
     {
       id: "showoff",
@@ -637,8 +637,8 @@
     let activeApolloHotspot = 0;
 
     const apolloMeta = {
-      version: "v1.0.0",
-      coreSize: "162 MB",
+      version: "v1.0.1",
+      coreSize: "163 MB",
       modelPackSize: "12.7 GB",
       coreDownloadUrl: DEFAULT_CORE_DOWNLOAD_URL
     };

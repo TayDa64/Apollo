@@ -202,7 +202,7 @@ test("G23D-01.6: manifest.json is valid JSON with Core, Offline Models, and Deve
   assert.equal(manifest.publisher, "LikuLabs");
   assert.equal(manifest.support_email, "support@likulabs.com");
 
-  assert.equal(manifest.bundles.core.filename, "ApolloSetup-v1.0.0.exe");
+  assert.equal(manifest.bundles.core.filename, "ApolloSetup-v1.0.1.exe");
   assert.equal(manifest.bundles.core.requires_license, false);
   assert.match(manifest.bundles.core.sha256, /^[a-f0-9]{64}$/);
   assert.ok(manifest.bundles.core.size_bytes > 0);
@@ -233,7 +233,7 @@ test("G23D-01.7: index.html contains exact locked prices, Founder disclosure, an
   );
 
   // Core installer, manifest, and SmartScreen guidance
-  assert.ok(html.includes("ApolloSetup-v1.0.0.exe"), "Core installer filename missing");
+  assert.ok(html.includes("ApolloSetup-v1.0.1.exe"), "Core installer filename missing");
   assert.ok(html.includes("manifest.json"), "SHA-256 manifest link missing");
   assert.ok(html.includes("SmartScreen"), "Windows SmartScreen note missing");
 
@@ -380,9 +380,9 @@ test("G23E-D1.1: #requirements section & nav link exist with exact Bundle 1 Core
   for (const token of [
     "Bundle 1",
     "Apollo Core",
-    "162 MB",
-    "350 MB",
-    "ApolloSetup-v1.0.0.exe",
+    "163 MB",
+    "354 MB",
+    "ApolloSetup-v1.0.1.exe",
     "/v1/manifest",
     "Windows 10 (21H2+) or Windows 11 (64-bit)",
     "4-core x64",
@@ -550,16 +550,16 @@ test("G23E-D1.3: app.js wires /v1/manifest and /v1/downloads/core with ./manifes
 
 test("G23E-D1.4: manifest.json aligns with /v1/manifest schema and web/site still has 0 forbidden host matches and 0 street addresses", () => {
   const manifest = JSON.parse(readSiteFile("manifest.json"));
-  assert.equal(manifest.latest_version, "1.0.0");
+  assert.equal(manifest.latest_version, "1.0.1");
   assert.ok(manifest.download_url.endsWith("/v1/downloads/core"));
-  assert.equal(manifest.size_bytes, 169975168);
-  assert.equal(manifest.core.estimated_size_mb, 162);
-  assert.equal(manifest.core.installed_size_mb, 350);
-  assert.equal(manifest.core.size_bytes, 169975168);
-  assert.equal(manifest.core.installed_size_bytes, 366540982);
+  assert.equal(manifest.size_bytes, 171051456);
+  assert.equal(manifest.core.estimated_size_mb, 163);
+  assert.equal(manifest.core.installed_size_mb, 354);
+  assert.equal(manifest.core.size_bytes, 171051456);
+  assert.equal(manifest.core.installed_size_bytes, 371060824);
   assert.match(manifest.core.sha256, /^[a-f0-9]{64}$/);
-  assert.equal(manifest.bundles.core.size_bytes, 169975168);
-  assert.equal(manifest.bundles.core.installed_size_bytes, 366540982);
+  assert.equal(manifest.bundles.core.size_bytes, 171051456);
+  assert.equal(manifest.bundles.core.installed_size_bytes, 371060824);
   assert.equal(manifest.model_pack.estimated_size_gb, 12.7);
   assert.equal(manifest.model_pack.size_bytes, 13597961601);
   assert.match(manifest.model_pack.sha256, /^[a-f0-9]{64}$/);
@@ -657,7 +657,7 @@ test("G23E-D1.5: app.js live manifest hydration updates DOM sizes/SHA-256 and gr
     "https://api.likulabs.com/v1/manifest",
     "./manifest.json"
   ]);
-  assert.equal(domA.map["[data-core-size]"][0].textContent, "162 MB");
+  assert.equal(domA.map["[data-core-size]"][0].textContent, "163 MB");
   assert.equal(domA.map["[data-model-pack-size]"][0].textContent, "12.7 GB");
   assert.equal(
     domA.map["[data-core-download]"][0].getAttribute("href"),
@@ -985,17 +985,17 @@ test("G23P4-01.2: all 8 required documentation sections exist, every TOC/interna
     assert.ok(allIds.has(targetId), `Unresolved data-copy-target="#${targetId}" in docs.html`);
   }
 
-  // Verified v1.0.0 release sizes and SHA-256 hashes stay aligned with manifest.json
-  assert.ok(docsHtml.includes("162 MB"), "docs.html missing Bundle 1 Core download size (162 MB)");
-  assert.ok(docsHtml.includes("350 MB"), "docs.html missing Bundle 1 Core installed size (350 MB)");
+  // Verified v1.0.1 release sizes and SHA-256 hashes stay aligned with manifest.json
+  assert.ok(docsHtml.includes("163 MB"), "docs.html missing Bundle 1 Core download size (163 MB)");
+  assert.ok(docsHtml.includes("354 MB"), "docs.html missing Bundle 1 Core installed size (354 MB)");
   assert.ok(docsHtml.includes("12.7 GB"), "docs.html missing Bundle 2 Model Pack size (12.7 GB)");
   assert.ok(
-    docsHtml.includes("169,975,168"),
-    "docs.html missing Authenticode-signed Core installer byte count (169,975,168)"
+    docsHtml.includes("171,051,456"),
+    "docs.html missing Authenticode-signed Core installer byte count (171,051,456)"
   );
   assert.ok(
-    docsHtml.includes("366,540,982"),
-    "docs.html missing Authenticode-signed Core installed byte count (366,540,982)"
+    docsHtml.includes("371,060,824"),
+    "docs.html missing Authenticode-signed Core installed byte count (371,060,824)"
   );
   assert.equal(
     docsHtml.includes("169,947,640"),
@@ -1474,8 +1474,8 @@ test("Track B (v1.0.1): docs.html signed byte-count sync, canonical custom-domai
   const sponsorFeed = JSON.parse(readSiteFile("assets/sponsor_feed_v1.json"));
 
   // 1. Authenticode-signed Core installer & installed byte counts locked across manifest.json and docs.html
-  const signedCoreBytes = 169975168;
-  const signedInstalledBytes = 366540982;
+  const signedCoreBytes = 171051456;
+  const signedInstalledBytes = 371060824;
   const signedCoreFormatted = signedCoreBytes.toLocaleString("en-US");
   const signedInstalledFormatted = signedInstalledBytes.toLocaleString("en-US");
 

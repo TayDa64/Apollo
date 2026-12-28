@@ -15,7 +15,7 @@
     customApiBaseUrl: "https://api.likulabs.com",
     downloadsBaseUrl: "https://api.likulabs.com",
     coreInstallerPath: "/v1/downloads/core",
-    coreInstallerFilename: "ApolloSetup-v1.0.0.exe",
+    coreInstallerFilename: "ApolloSetup-v1.0.1.exe",
     coreDownloadUrl: DEFAULT_API_BASE + "/v1/downloads/core",
     manifestUrl: DEFAULT_API_BASE + "/v1/manifest",
     fallbackManifestUrl: "./manifest.json",
@@ -136,7 +136,7 @@
       {};
 
     const version = String(
-      src.latest_version || src.version || coreObj.version || "1.0.0"
+      src.latest_version || src.version || coreObj.version || "1.0.1"
     ).replace(/^v/i, "");
 
     const coreBytes =
@@ -165,7 +165,7 @@
     return {
       version: version,
       core: {
-        filename: coreObj.filename || config.coreInstallerFilename || "ApolloSetup-v1.0.0.exe",
+        filename: coreObj.filename || config.coreInstallerFilename || "ApolloSetup-v1.0.1.exe",
         downloadUrl: coreDownloadUrl(coreObj.download_url || coreObj.url || src.download_url || null),
         sizeBytes: coreBytes,
         estimatedSizeMb: coreEstimatedMb,
