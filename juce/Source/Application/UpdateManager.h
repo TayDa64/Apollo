@@ -30,7 +30,7 @@
 namespace ApolloUpdates
 {
 
-inline constexpr const char* kCurrentAppVersion = "1.0.0";
+inline constexpr const char* kCurrentAppVersion = "1.0.1";
 inline constexpr const char* kDefaultManifestUrl = "https://api.likulabs.com/v1/manifest";
 inline constexpr const char* kLegacyManifestUrl = "https://apollo-license-api.liku408.workers.dev/v1/manifest";
 inline constexpr const char* kManifestUrlEnvVar = "APOLLO_UPDATE_MANIFEST_URL";

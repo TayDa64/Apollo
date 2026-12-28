@@ -1088,9 +1088,9 @@ private:
             addAndMakeVisible(deactivateLicenseBtn);
 
             styleButton(upgradeBillingBtn, false);
-            upgradeBillingBtn.setTooltip("View Apollo Pro & Founder plans at likulabs-apollo.pages.dev");
+            upgradeBillingBtn.setTooltip("View Apollo Pro & Founder plans at apollo.likulabs.com");
             upgradeBillingBtn.onClick = []() {
-                juce::URL("https://likulabs-apollo.pages.dev/#pricing").launchInDefaultBrowser();
+                juce::URL("https://apollo.likulabs.com/#pricing").launchInDefaultBrowser();
             };
             addAndMakeVisible(upgradeBillingBtn);
 

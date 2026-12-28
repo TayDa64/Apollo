@@ -594,7 +594,7 @@ private:
     ApolloUpdates::UpdateManager updateManager;
     ApolloUpdates::UpdateManifest cachedAvailableUpdate;
     bool hasAvailableUpdate = false;
-    juce::String cachedUpdateStatusText { "Apollo v1.0.0 - Up to date" };
+    juce::String cachedUpdateStatusText { "Apollo v1.0.1 - Up to date" };
     std::atomic<bool> licenseOpInFlight { false };
     std::atomic<bool> updateOpInFlight { false };
 

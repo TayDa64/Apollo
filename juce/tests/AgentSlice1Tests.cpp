@@ -11189,7 +11189,9 @@ void testG23E_A1_AutoUpdaterSha256SettingsUiAndAppStateLicense()
         settingsUi.selectProvidersTab();
         settingsUi.resized();
 
-        EXPECT(settingsUi.getUpdateStatusTextForTest() == "Apollo v1.0.0 - Up to date");
+        EXPECT(juce::String(ApolloUpdates::kCurrentAppVersion) == "1.0.1");
+        EXPECT(juce::String(ApolloMonetization::kDefaultLicenseAppVersion) == "1.0.1");
+        EXPECT(settingsUi.getUpdateStatusTextForTest() == "Apollo v1.0.1 - Up to date");
         EXPECT(settingsUi.isInstallUpdateEnabledForTest() == false);
 
         int checkCalls = 0;

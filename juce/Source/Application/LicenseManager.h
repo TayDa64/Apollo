@@ -30,7 +30,7 @@ namespace ApolloMonetization
 inline constexpr const char* kDefaultLicenseApiBaseUrl = "https://api.likulabs.com";
 inline constexpr const char* kLegacyLicenseApiBaseUrl = "https://apollo-license-api.liku408.workers.dev";
 inline constexpr const char* kLicenseApiEnvVar = "APOLLO_LICENSE_API_URL";
-inline constexpr const char* kDefaultLicenseAppVersion = "1.0.0";
+inline constexpr const char* kDefaultLicenseAppVersion = "1.0.1";
 
 //==============================================================================
 // Pure C++17 FIPS 180-4 SHA-256 (zero external module dependencies)
