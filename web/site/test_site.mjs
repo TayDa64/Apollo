@@ -552,10 +552,14 @@ test("G23E-D1.4: manifest.json aligns with /v1/manifest schema and web/site stil
   const manifest = JSON.parse(readSiteFile("manifest.json"));
   assert.equal(manifest.latest_version, "1.0.0");
   assert.ok(manifest.download_url.endsWith("/v1/downloads/core"));
+  assert.equal(manifest.size_bytes, 169975168);
   assert.equal(manifest.core.estimated_size_mb, 162);
   assert.equal(manifest.core.installed_size_mb, 350);
   assert.equal(manifest.core.size_bytes, 169975168);
+  assert.equal(manifest.core.installed_size_bytes, 366540982);
   assert.match(manifest.core.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(manifest.bundles.core.size_bytes, 169975168);
+  assert.equal(manifest.bundles.core.installed_size_bytes, 366540982);
   assert.equal(manifest.model_pack.estimated_size_gb, 12.7);
   assert.equal(manifest.model_pack.size_bytes, 13597961601);
   assert.match(manifest.model_pack.sha256, /^[a-f0-9]{64}$/);
@@ -985,6 +989,24 @@ test("G23P4-01.2: all 8 required documentation sections exist, every TOC/interna
   assert.ok(docsHtml.includes("162 MB"), "docs.html missing Bundle 1 Core download size (162 MB)");
   assert.ok(docsHtml.includes("350 MB"), "docs.html missing Bundle 1 Core installed size (350 MB)");
   assert.ok(docsHtml.includes("12.7 GB"), "docs.html missing Bundle 2 Model Pack size (12.7 GB)");
+  assert.ok(
+    docsHtml.includes("169,975,168"),
+    "docs.html missing Authenticode-signed Core installer byte count (169,975,168)"
+  );
+  assert.ok(
+    docsHtml.includes("366,540,982"),
+    "docs.html missing Authenticode-signed Core installed byte count (366,540,982)"
+  );
+  assert.equal(
+    docsHtml.includes("169,947,640"),
+    false,
+    "docs.html still contains pre-signing Core installer byte count (169,947,640)"
+  );
+  assert.equal(
+    docsHtml.includes("366,525,350"),
+    false,
+    "docs.html still contains pre-signing Core installed byte count (366,525,350)"
+  );
   assert.ok(docsHtml.includes(manifest.core.sha256), "docs.html Core SHA-256 out of sync with manifest.json");
   assert.ok(
     docsHtml.includes(manifest.model_pack.sha256),
@@ -1442,4 +1464,160 @@ test("G23P5-01.3: zero third-party streaming brand names or developer OAuth jarg
   assert.ok(authJs.includes("openAuthModal"), "auth.js must provide centered openAuthModal dialog");
   assert.ok(authJs.includes("hasGoogle || hasGithub"), "auth.js must only render social OAuth buttons when enabled");
   assert.ok(authJs.includes("consumeOAuthErrorFromUrl"), "auth.js must parse and strip ?auth_error= redirects cleanly");
+});
+
+test("Track B (v1.0.1): docs.html signed byte-count sync, canonical custom-domain defaults, and zero stale sandbox fallback IDs", () => {
+  const docsHtml = readSiteFile("docs.html");
+  const appJs = readSiteFile("app.js");
+  const manifestRaw = readSiteFile("manifest.json");
+  const manifest = JSON.parse(manifestRaw);
+  const sponsorFeed = JSON.parse(readSiteFile("assets/sponsor_feed_v1.json"));
+
+  // 1. Authenticode-signed Core installer & installed byte counts locked across manifest.json and docs.html
+  const signedCoreBytes = 169975168;
+  const signedInstalledBytes = 366540982;
+  const signedCoreFormatted = signedCoreBytes.toLocaleString("en-US");
+  const signedInstalledFormatted = signedInstalledBytes.toLocaleString("en-US");
+
+  assert.equal(manifest.size_bytes, signedCoreBytes);
+  assert.equal(manifest.core.size_bytes, signedCoreBytes);
+  assert.equal(manifest.core.installed_size_bytes, signedInstalledBytes);
+  assert.equal(manifest.bundles.core.size_bytes, signedCoreBytes);
+  assert.equal(manifest.bundles.core.installed_size_bytes, signedInstalledBytes);
+
+  const coreByteCount = docsHtml.split(signedCoreFormatted).length - 1;
+  const installedByteCount = docsHtml.split(signedInstalledFormatted).length - 1;
+  assert.ok(
+    coreByteCount >= 2,
+    `docs.html must cite signed installer size ${signedCoreFormatted} in both intro prose and requirements table (found ${coreByteCount})`
+  );
+  assert.ok(
+    installedByteCount >= 2,
+    `docs.html must cite signed installed size ${signedInstalledFormatted} in both intro prose and requirements table (found ${installedByteCount})`
+  );
+
+  for (const staleBytes of ["169,947,640", "169947640", "366,525,350", "366525350"]) {
+    assert.equal(
+      docsHtml.includes(staleBytes),
+      false,
+      `docs.html must not contain pre-signing byte count ${staleBytes}`
+    );
+    assert.equal(
+      manifestRaw.includes(staleBytes),
+      false,
+      `manifest.json must not contain pre-signing byte count ${staleBytes}`
+    );
+  }
+
+  // 2. Zero stale Stripe sandbox fallback IDs in web/site/app.js; live production Stripe price IDs locked
+  const staleSandboxIds = [
+    "prod_VpSZxbrPOmAjHA",
+    "price_1UnnerRV6rqYeqQEZ7Mk8DPT",
+    "price_1UnnerRV6rqYeqQEI1KciYnV",
+    "price_1UnnerRV6rqYeqQEGhZSJJKa",
+    "price_1Unner"
+  ];
+  for (const staleId of staleSandboxIds) {
+    assert.equal(
+      appJs.includes(staleId),
+      false,
+      `app.js must not contain stale sandbox Stripe ID ${staleId}`
+    );
+  }
+
+  const defaultSandbox = { window: {} };
+  new vm.Script(appJs, { filename: "app.js" }).runInNewContext(defaultSandbox);
+  const cfg = defaultSandbox.window.APOLLO_CONFIG;
+  assert.equal(cfg.apiBaseUrl, "https://api.likulabs.com");
+  assert.equal(cfg.customApiBaseUrl, "https://api.likulabs.com");
+  assert.equal(cfg.downloadsBaseUrl, "https://api.likulabs.com");
+  assert.equal(cfg.coreDownloadUrl, "https://api.likulabs.com/v1/downloads/core");
+  assert.equal(cfg.manifestUrl, "https://api.likulabs.com/v1/manifest");
+  assert.equal(cfg.supportEmail, "support@likulabs.com");
+  assert.equal(cfg.plans.apollo_pro_monthly.stripePriceId, "price_1UpESiRi1Ut8a9igTmhvv52C");
+  assert.equal(cfg.plans.apollo_pro_annual.stripePriceId, "price_1UpETHRi1Ut8a9igHKKd4a7x");
+  assert.equal(cfg.plans.apollo_founder_lifetime.stripePriceId, "price_1UpETVRi1Ut8a9igxjkITnhX");
+
+  // Backward-compatible override for legacy v1.0.0 Workers endpoint must remain functional
+  const legacyOverride = {
+    window: { APOLLO_CONFIG: { apiBaseUrl: "https://apollo-license-api.liku408.workers.dev" } }
+  };
+  new vm.Script(appJs, { filename: "app.js" }).runInNewContext(legacyOverride);
+  assert.equal(
+    legacyOverride.window.APOLLO_CONFIG.coreDownloadUrl,
+    "https://apollo-license-api.liku408.workers.dev/v1/downloads/core"
+  );
+  assert.equal(
+    legacyOverride.window.APOLLO_CONFIG.manifestUrl,
+    "https://apollo-license-api.liku408.workers.dev/v1/manifest"
+  );
+
+  // 3. Zero legacy workers.dev / likulabs.cloud / pages.dev defaults in app.js, manifest.json, and docs.html
+  const legacyDefaults = ["workers.dev", "likulabs.cloud", "pages.dev", "support@likulabs.cloud"];
+  for (const [label, content] of [
+    ["app.js", appJs],
+    ["manifest.json", manifestRaw],
+    ["docs.html", docsHtml]
+  ]) {
+    const lower = content.toLowerCase();
+    for (const legacy of legacyDefaults) {
+      assert.equal(
+        lower.includes(legacy),
+        false,
+        `${label} must not contain legacy default host/email "${legacy}"`
+      );
+    }
+  }
+
+  assert.equal(manifest.api_base_url, "https://api.likulabs.com");
+  assert.equal(manifest.downloads_base_url, "https://api.likulabs.com");
+  assert.equal(manifest.download_url, "https://api.likulabs.com/v1/downloads/core");
+  assert.equal(manifest.core.download_url, "https://api.likulabs.com/v1/downloads/core");
+  assert.equal(manifest.model_pack.download_url, "https://api.likulabs.com/v1/downloads/model-pack");
+  assert.equal(manifest.bundles.core.download_url, "https://api.likulabs.com/v1/downloads/core");
+  assert.equal(manifest.bundles.offline_models.download_url, "https://api.likulabs.com/v1/downloads/model-pack");
+  assert.equal(manifest.sponsor_feed_url, "https://apollo.likulabs.com/assets/sponsor_feed_v1.json");
+  assert.equal(manifest.support_email, "support@likulabs.com");
+
+  // 4. sponsor_feed_v1.json uses canonical apollo.likulabs.com for house click_urls while keeping v1.0.0 allowlist hosts
+  assert.ok(sponsorFeed.allowed_click_hosts.includes("apollo.likulabs.com"));
+  assert.ok(sponsorFeed.allowed_click_hosts.includes("likulabs.com"));
+  assert.ok(
+    sponsorFeed.allowed_click_hosts.includes("apollo.likulabs.cloud") &&
+      sponsorFeed.allowed_click_hosts.includes("likulabs-apollo.pages.dev"),
+    "sponsor_feed_v1.json must retain backward-compatible v1.0.0 hosts in allowed_click_hosts"
+  );
+  for (const slot of sponsorFeed.slots) {
+    const clickLower = String(slot.click_url).toLowerCase();
+    for (const legacy of legacyDefaults) {
+      assert.equal(
+        clickLower.includes(legacy),
+        false,
+        `sponsor_feed_v1.json slot ${slot.id} click_url must not use legacy default "${legacy}"`
+      );
+    }
+    if (slot.network === "house") {
+      assert.ok(
+        slot.click_url.startsWith("https://apollo.likulabs.com/"),
+        `House slot ${slot.id} must target https://apollo.likulabs.com/`
+      );
+    }
+  }
+
+  // 5. packaging/apollo_core.iss uses canonical likulabs.com / apollo.likulabs.com metadata with zero legacy hosts
+  const issPath = path.resolve(SITE_DIR, "../../packaging/apollo_core.iss");
+  if (fs.existsSync(issPath)) {
+    const issText = fs.readFileSync(issPath, "utf8");
+    const issLower = issText.toLowerCase();
+    for (const legacy of legacyDefaults) {
+      assert.equal(
+        issLower.includes(legacy),
+        false,
+        `packaging/apollo_core.iss must not contain legacy default "${legacy}"`
+      );
+    }
+    assert.ok(issText.includes('#define AppPublisherURL "https://likulabs.com"'));
+    assert.ok(issText.includes('#define AppSupportURL "https://apollo.likulabs.com/support.html"'));
+    assert.ok(issText.includes('#define AppUpdatesURL "https://apollo.likulabs.com/#download"'));
+  }
 });
