@@ -151,10 +151,10 @@
       shortLabel: "Showoff",
       tagline: "Look ma, no clickers.",
       cardSummary:
-        "Hands-free gesture presentations, dual-mode deck studio with AI outlining, and live audience AI Q&A.",
+        "Keynote deck studio with PowerPoint import, 3-window Speaker View, hands-free gestures, and live audience AI Q&A.",
       cardPreviews: [
-        { src: "assets/previews/showoff-dual-studio.png", label: "Dual-Mode Deck Studio" },
-        { src: "assets/previews/presenter-builder-overview.png", label: "Hands-Free Presenter Stage" },
+        { src: "assets/previews/presenter-builder-overview.png", label: "3-Window Speaker View" },
+        { src: "assets/previews/showoff-dual-studio.png", label: "Keynote Deck Studio" },
         { src: "assets/previews/audience-poll-and-questions.png", label: "Audience Polls & AI Q&A" }
       ],
       status: "Live Subdomain",
@@ -486,35 +486,35 @@
   const SHOWOFF_BEATS = [
     {
       code: "01",
-      title: "Builder Workspace",
-      summary: "Rehearse slides with stage, left dock (Scene, Controls, Session, Semantic, Deck, Debug), and persistent browser state before going live.",
+      title: "Keynote Deck Studio",
+      summary: "Build slides inline with 6 visual themes, 8 layouts, pure-SVG charts, AI outlining, and direct PowerPoint (.pptx), PDF, or Keynote import.",
       meta: "showoff.likulabs.com",
-      previewSrc: "assets/previews/presenter-builder-overview.png",
-      previewCaption: "Showoff Presenter Builder workspace with live stage, dock panels, and rehearsal controls."
+      previewSrc: "assets/previews/showoff-dual-studio.png",
+      previewCaption: "Showoff Keynote Deck Studio with slide filmstrip, inline editing, theme picker, and typography controls."
     },
     {
       code: "02",
-      title: "Semantic Slide Parsing",
-      summary: "Analyze any slide to generate semantic regions, poll drafts, hints, drill-down prompts, and queued audience prompts.",
-      meta: "AI-Assisted Prompts",
+      title: "3-Window Speaker View",
+      summary: "Hold Peace to expand Slides, Private Speaker Notes, and Live Q&A simultaneously — raise 1, 2, or 3 fingers to focus a window while broadcast viewers see your camera.",
+      meta: "Smart Privacy Split",
       previewSrc: "assets/previews/presenter-builder-overview.png",
-      previewCaption: "Semantic slide analysis surfaces contextual teaching cues without breaking speaker eye contact."
+      previewCaption: "3-Window Speaker View with numbered channels, private notes, live Q&A, and Clean Broadcast Output."
     },
     {
       code: "03",
-      title: "Hands-Free Pacing",
-      summary: "Stay present with the room — advance through structured beats without hardware clickers while retaining instant manual override.",
+      title: "Hands-Free Gestures & LEDs",
+      summary: "Swipe to pace slides, pause with Open Palm, and summon color-coded Q&A, Poll, and AI stage modals with a single finger — zero clickers required.",
       meta: "Look Ma, No Clickers",
-      previewSrc: "assets/previews/audience-poll-and-questions.png",
-      previewCaption: "Live audience companion synchronizes polls, Q&A, reactions, and captions alongside the presenter stage."
+      previewSrc: "assets/previews/presenter-builder-overview.png",
+      previewCaption: "21-landmark hand gesture controls, passive stage notification LEDs, and guided stream setup."
     },
     {
       code: "04",
-      title: "Audience Companion & Captions",
-      summary: "Participants follow along via session link, vote in live polls, submit moderated questions, and review live transcript captions.",
+      title: "Audience Companion & AI Q&A",
+      summary: "Attendees scan the room QR to follow slides live, vote in polls, raise hands, and ask Subject AI or escalate questions directly to the stage.",
       meta: "Dedicated Subdomain",
       previewSrc: "assets/previews/audience-poll-and-questions.png",
-      previewCaption: "Audience companion view showing active poll voting, questions, and live engagement tools."
+      previewCaption: "Live audience companion synchronized via WebSockets with polls, Q&A, reactions, and Subject AI."
     }
   ];
 
