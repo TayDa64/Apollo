@@ -27,8 +27,13 @@ const REQUIRED_FILES = [
   "assets/apollo/05-synth-fx-rack.png",
   "assets/apollo/06-settings-license-updater.png",
   "assets/apollo/07-neural-gpu-settings.png",
+  "assets/og/likulabs-hub.png",
+  "assets/previews/apollo-radio-charts.png",
+  "assets/previews/showoff-dual-studio.png",
   "assets/previews/presenter-builder-overview.png",
   "assets/previews/audience-poll-and-questions.png",
+  "assets/previews/civicbrief-map-hub.png",
+  "assets/previews/civicbrief-311-boundary.png",
   "assets/previews/resident-dashboard.png",
   "assets/previews/benefit-passport-los-altos.png",
   "test_hub.mjs"
@@ -309,6 +314,9 @@ test("HUB-07: overflow detection enables infinite-carousel arrows and updates st
     "brand-chevron": makeEl("brand-chevron"),
     "brand-dropdown": makeEl("brand-dropdown"),
     "menu-settings-badge": makeEl("menu-settings-badge"),
+    "menu-immersive-btn": makeEl("menu-immersive-btn"),
+    "menu-immersive-label": makeEl("menu-immersive-label"),
+    "menu-immersive-badge": makeEl("menu-immersive-badge"),
     "btn-exit-immersive": makeEl("btn-exit-immersive"),
     "btn-mode-window": makeEl("btn-mode-window"),
     "btn-mode-immersive": makeEl("btn-mode-immersive"),
@@ -337,13 +345,26 @@ test("HUB-07: overflow detection enables infinite-carousel arrows and updates st
       matchMedia: () => ({ matches: false, addEventListener() {} })
     },
     document: doc,
-    setTimeout: (fn) => fn()
+    setTimeout: (fn) => fn(),
+    setInterval: () => 1,
+    clearInterval() {}
   };
 
   script.runInNewContext(sandbox);
   const hub = sandbox.window.LIKULABS_HUB;
 
   assert.equal(hub.getState().overflowing, true);
+  assert.equal(byId["stage-content"].innerHTML.includes("Explore Apollo"), false);
+  assert.equal(byId["stage-content"].innerHTML.includes('class="hero-actions"'), false);
+
+  byId["brand-dropdown"].hidden = false;
+  byId["menu-immersive-btn"].dispatch("click");
+  assert.equal(hub.getState().isImmersive, true);
+  assert.equal(byId["brand-dropdown"].hidden, true);
+  assert.equal(byId["menu-immersive-label"].textContent, "Exit Immersive Stage");
+  byId["menu-immersive-btn"].dispatch("click");
+  assert.equal(hub.getState().isImmersive, false);
+
   byId["dock-prev-btn"].dispatch("click");
   assert.equal(hub.getState().activeAppId, "civicbrief");
   byId["dock-next-btn"].dispatch("click");
@@ -352,4 +373,49 @@ test("HUB-07: overflow detection enables infinite-carousel arrows and updates st
   byId["liquid-dock"].clientWidth = 560;
   hub.syncDockMetrics();
   assert.equal(hub.getState().overflowing, false);
+});
+
+test("HUB-08: Studio Hub facelift removes hero Explore Apollo, places Immersive between Login & About, and wires 1200x630 OG & revolving suite previews", () => {
+  const html = readHubFile("index.html");
+  const js = readHubFile("app.js");
+
+  // 1. Open Graph & Twitter summary_large_image metadata + valid 1200x630 PNG dimensions
+  assert.ok(html.includes('property="og:image" content="https://www.likulabs.com/assets/og/likulabs-hub.png"'));
+  assert.ok(html.includes('property="og:image:width" content="1200"'));
+  assert.ok(html.includes('property="og:image:height" content="630"'));
+  assert.ok(html.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(html.includes('name="twitter:image" content="https://www.likulabs.com/assets/og/likulabs-hub.png"'));
+
+  const ogPng = fs.readFileSync(path.join(HUB_DIR, "assets/og/likulabs-hub.png"));
+  assert.equal(ogPng.readUInt32BE(16), 1200, "likulabs-hub.png width must be 1200");
+  assert.equal(ogPng.readUInt32BE(20), 630, "likulabs-hub.png height must be 630");
+
+  // 2. Enter Immersive Stage sits inside chevron menu strictly after Login and before About Us
+  const loginIdx = html.indexOf('data-menu-panel="login"');
+  const immersiveIdx = html.indexOf('id="menu-immersive-btn"');
+  const aboutIdx = html.indexOf('data-menu-panel="about"');
+  assert.ok(loginIdx > 0 && immersiveIdx > 0 && aboutIdx > 0, "Chevron menu must contain Login, Immersive, and About Us");
+  assert.ok(
+    loginIdx < immersiveIdx && immersiveIdx < aboutIdx,
+    "Enter Immersive Stage must be placed strictly below Login and above About Us"
+  );
+
+  // 3. Studio Hub omits hero primaryCta/secondaryCta; suite apps define rich summaries & revolving preview assets
+  const sandbox = { window: {} };
+  new vm.Script(js, { filename: "web/hub/app.js" }).runInNewContext(sandbox);
+  const apps = sandbox.window.LIKULABS_HUB.APPS;
+  const studio = apps.find((a) => a.id === "studio");
+  assert.equal(studio.primaryCta ?? null, null);
+  assert.equal(studio.secondaryCta ?? null, null);
+
+  const expectedCounts = { apollo: 5, showoff: 3, civicbrief: 3 };
+  for (const [id, minCount] of Object.entries(expectedCounts)) {
+    const app = apps.find((a) => a.id === id);
+    assert.ok(app.cardSummary && app.cardSummary.length >= 60, `${id} must define descriptive cardSummary`);
+    assert.ok(Array.isArray(app.cardPreviews) && app.cardPreviews.length >= minCount, `${id} must define >= ${minCount} cardPreviews`);
+    for (const slide of app.cardPreviews) {
+      assert.ok(slide.label && slide.src, `${id} preview slide needs label and src`);
+      assert.ok(fs.existsSync(path.join(HUB_DIR, slide.src)), `Missing suite preview asset: ${slide.src}`);
+    }
+  }
 });

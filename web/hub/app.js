@@ -71,15 +71,22 @@
         "</svg>",
       heroTitle: "Quiet, human-centered software across creative worlds.",
       heroBody:
-        "LikuLabs builds focused, craft-driven applications spanning local-first music production, hands-free presenting, and calm civic clarity. Glide across the Liquid Glass switcher above to step into each application.",
-      primaryCta: { label: "Explore Apollo", action: "switch:apollo" },
-      secondaryCta: { label: "Enter Immersive Stage", action: "toggle-immersive" }
+        "LikuLabs builds focused, craft-driven applications spanning local-first music production, hands-free presenting, and calm civic clarity. Explore any application card below or glide across the Liquid Glass switcher above."
     },
     {
       id: "apollo",
       name: "Apollo",
       shortLabel: "Apollo",
       tagline: "Local-First Neural DAW",
+      cardSummary:
+        "Native Windows DAW with 16-pad stem chopping, multi-engine synths, local AI stems, and live community radio.",
+      cardPreviews: [
+        { src: "assets/apollo/01-arrange-workspace.png", label: "Arrange & Producer Agent" },
+        { src: "assets/apollo/02-mixer-console.png", label: "Pro Studio Mixer" },
+        { src: "assets/apollo/04-stem-studio-chopper.png", label: "16-Pad Stem Chopper" },
+        { src: "assets/apollo/05-synth-fx-rack.png", label: "5-Engine Synth & FX" },
+        { src: "assets/previews/apollo-radio-charts.png", label: "Apollo Radio & Charts" }
+      ],
       status: "Live \u00B7 v1.0.1",
       statusGlyph: "\u25CF",
       domain: "apollo.likulabs.com",
@@ -143,6 +150,13 @@
       name: "Showoff",
       shortLabel: "Showoff",
       tagline: "Look ma, no clickers.",
+      cardSummary:
+        "Hands-free gesture presentations, dual-mode deck studio with AI outlining, and live audience AI Q&A.",
+      cardPreviews: [
+        { src: "assets/previews/showoff-dual-studio.png", label: "Dual-Mode Deck Studio" },
+        { src: "assets/previews/presenter-builder-overview.png", label: "Hands-Free Presenter Stage" },
+        { src: "assets/previews/audience-poll-and-questions.png", label: "Audience Polls & AI Q&A" }
+      ],
       status: "Live Subdomain",
       statusGlyph: "\u25A3",
       domain: "showoff.likulabs.com",
@@ -200,6 +214,13 @@
       name: "CivicBrief",
       shortLabel: "CivicBrief",
       tagline: "CivicPulse \u00B7 Calm Civic Clarity",
+      cardSummary:
+        "Map-first civic intelligence across 176 California cities & 35 counties with live Legistar agendas and cited AI.",
+      cardPreviews: [
+        { src: "assets/previews/civicbrief-map-hub.png", label: "California Map-First Hub" },
+        { src: "assets/previews/civicbrief-311-boundary.png", label: "311 Reports & Boundary" },
+        { src: "assets/previews/benefit-passport-los-altos.png", label: "Benefits & Rent Screening" }
+      ],
       status: "Live Subdomain",
       statusGlyph: "\u25D0",
       domain: "civicbrief.likulabs.com",
@@ -586,6 +607,9 @@
     const menuSettingsBadge = document.getElementById("menu-settings-badge");
     const menuLoginLabel = document.getElementById("menu-login-label");
     const menuLoginBadge = document.getElementById("menu-login-badge");
+    const menuImmersiveBtn = document.getElementById("menu-immersive-btn");
+    const menuImmersiveLabel = document.getElementById("menu-immersive-label");
+    const menuImmersiveBadge = document.getElementById("menu-immersive-badge");
     const panelLogin = document.getElementById("panel-login");
     const btnExitImmersive = document.getElementById("btn-exit-immersive");
     const btnWindow = document.getElementById("btn-mode-window");
@@ -635,6 +659,10 @@
     let activeCivicLens = "brief";
     let activeApolloScreen = 0;
     let activeApolloHotspot = 0;
+    const suitePreviewIndices = { apollo: 0, showoff: 0, civicbrief: 0 };
+    const suitePreviewPaused = { apollo: false, showoff: false, civicbrief: false };
+    let suiteRevolverTimer = null;
+    let suiteRevolverTick = 0;
 
     const apolloMeta = {
       version: "v1.0.1",
@@ -1406,10 +1434,52 @@
             const p = getPalette(item);
             const statusText =
               item.id === "apollo" ? "Live \u00B7 " + apolloMeta.version : item.status;
+            const previews = Array.isArray(item.cardPreviews) ? item.cardPreviews : [];
+            const activeSlide =
+              previews.length > 0 ? (suitePreviewIndices[item.id] || 0) % previews.length : 0;
+            const slidesHtml = previews
+              .map(
+                (prev, sIdx) =>
+                  '<img class="suite-card-slide' +
+                  (sIdx === activeSlide ? " is-active" : "") +
+                  '" src="' +
+                  prev.src +
+                  '" alt="' +
+                  item.name +
+                  " \u2014 " +
+                  prev.label +
+                  '" loading="' +
+                  (sIdx === 0 ? "eager" : "lazy") +
+                  '" />'
+              )
+              .join("");
+            const pipsHtml =
+              previews.length > 1
+                ? '<span class="suite-card-pips" style="color:' +
+                  p.ink +
+                  ';" aria-hidden="true">' +
+                  previews
+                    .map(
+                      (_, sIdx) =>
+                        '<span class="suite-card-pip' +
+                        (sIdx === activeSlide ? " is-active" : "") +
+                        '"></span>'
+                    )
+                    .join("") +
+                  "</span>"
+                : "";
+            const activeLabel = previews[activeSlide] ? previews[activeSlide].label : "";
+
             return (
               '<button type="button" data-jump-app="' +
               (offset + 1) +
+              '" data-suite-card="' +
+              item.id +
               '" class="stage-card suite-card">' +
+              '<div class="suite-card-media" aria-hidden="true">' +
+              slidesHtml +
+              '<div class="suite-card-scrim"></div>' +
+              "</div>" +
               '<div class="suite-card-top">' +
               '<span class="suite-glyph-box" style="background:' +
               p.tint +
@@ -1420,6 +1490,8 @@
               ';">' +
               item.glyphSvg +
               "</span>" +
+              '<span class="suite-card-top-right">' +
+              pipsHtml +
               '<span class="app-pill" style="background:' +
               p.tint +
               "; color:" +
@@ -1431,13 +1503,22 @@
               " " +
               statusText +
               "</span>" +
+              "</span>" +
               "</div>" +
+              '<div class="suite-card-overlay">' +
               '<div class="suite-card-body">' +
+              '<div class="suite-card-head-row">' +
               '<h3 class="suite-card-title">' +
               item.name +
               "</h3>" +
+              '<span class="suite-card-view-tag" data-suite-caption="' +
+              item.id +
+              '">' +
+              activeLabel +
+              "</span>" +
+              "</div>" +
               '<p class="suite-card-desc">' +
-              item.tagline +
+              (item.cardSummary || item.tagline) +
               "</p>" +
               "</div>" +
               '<div class="suite-card-footer">' +
@@ -1447,6 +1528,7 @@
               '<span class="suite-card-cta" style="color:' +
               p.ink +
               ';">Explore \u2192</span>' +
+              "</div>" +
               "</div>" +
               "</button>"
             );
@@ -1809,16 +1891,70 @@
       );
     }
 
+    function stopSuiteCardRevolver() {
+      if (suiteRevolverTimer !== null) {
+        if (typeof clearInterval === "function") {
+          clearInterval(suiteRevolverTimer);
+        }
+        suiteRevolverTimer = null;
+      }
+    }
+
+    function applySuiteCardSlide(appId, nextIdx) {
+      const appObj = APPS.find((a) => a.id === appId);
+      if (!appObj || !Array.isArray(appObj.cardPreviews) || appObj.cardPreviews.length < 2) return;
+      const len = appObj.cardPreviews.length;
+      const idx = ((nextIdx % len) + len) % len;
+      suitePreviewIndices[appId] = idx;
+      const cardEl = stageContent.querySelector('[data-suite-card="' + appId + '"]');
+      if (!cardEl) return;
+      cardEl.querySelectorAll(".suite-card-slide").forEach((img, i) => {
+        img.classList.toggle("is-active", i === idx);
+      });
+      cardEl.querySelectorAll(".suite-card-pip").forEach((pip, i) => {
+        pip.classList.toggle("is-active", i === idx);
+      });
+      const cap = cardEl.querySelector('[data-suite-caption="' + appId + '"]');
+      if (cap && appObj.cardPreviews[idx]) {
+        cap.textContent = appObj.cardPreviews[idx].label;
+      }
+    }
+
+    function startSuiteCardRevolver() {
+      stopSuiteCardRevolver();
+      if (activeIndex !== 0 || reducedMotion || typeof setInterval !== "function") return;
+      const order = ["apollo", "showoff", "civicbrief"];
+      suiteRevolverTimer = setInterval(() => {
+        if (activeIndex !== 0 || reducedMotion) {
+          stopSuiteCardRevolver();
+          return;
+        }
+        const targetId = order[suiteRevolverTick % order.length];
+        suiteRevolverTick += 1;
+        if (!suitePreviewPaused[targetId]) {
+          applySuiteCardSlide(targetId, (suitePreviewIndices[targetId] || 0) + 1);
+        }
+      }, 2200);
+    }
+
     function renderStage(app) {
+      stopSuiteCardRevolver();
       const statusText =
         app.id === "apollo" ? "Live \u00B7 " + apolloMeta.version : app.status;
       const secondaryCta =
-        app.id === "apollo"
+        app.id === "apollo" && app.secondaryCta
           ? Object.assign({}, app.secondaryCta, {
               label: "Download Core (Free \u00B7 " + apolloMeta.coreSize + ")",
               href: apolloMeta.coreDownloadUrl
             })
           : app.secondaryCta;
+      const hasActions = Boolean(app.primaryCta || secondaryCta);
+      const actionsHtml = hasActions
+        ? '<div class="hero-actions">' +
+          (app.primaryCta ? renderCta(app.primaryCta, "btn-primary") : "") +
+          (secondaryCta ? renderCta(secondaryCta, "btn-secondary") : "") +
+          "</div>"
+        : "";
 
       stageContent.innerHTML =
         '<div class="hero-header">' +
@@ -1840,15 +1976,14 @@
         app.heroBody +
         "</p>" +
         "</div>" +
-        '<div class="hero-actions">' +
-        renderCta(app.primaryCta, "btn-primary") +
-        renderCta(secondaryCta, "btn-secondary") +
-        "</div>" +
+        actionsHtml +
         "</div>" +
         renderAppSpecificStage(app);
 
       wireStageEvents();
-      if (app.id === "apollo") {
+      if (app.id === "studio") {
+        startSuiteCardRevolver();
+      } else if (app.id === "apollo") {
         updateAudioDomState();
       }
     }
@@ -1856,6 +1991,22 @@
     function wireStageEvents() {
       stageContent.querySelectorAll("[data-jump-app]").forEach((btn) => {
         btn.addEventListener("click", () => selectApp(Number(btn.dataset.jumpApp)));
+      });
+
+      stageContent.querySelectorAll("[data-suite-card]").forEach((card) => {
+        const cardId = card.dataset.suiteCard;
+        card.addEventListener("mouseenter", () => {
+          suitePreviewPaused[cardId] = true;
+        });
+        card.addEventListener("mouseleave", () => {
+          suitePreviewPaused[cardId] = false;
+        });
+        card.addEventListener("focus", () => {
+          suitePreviewPaused[cardId] = true;
+        });
+        card.addEventListener("blur", () => {
+          suitePreviewPaused[cardId] = false;
+        });
       });
 
       stageContent.querySelectorAll("[data-cta-action]").forEach((btn) => {
@@ -2092,6 +2243,18 @@
       if (btnExitImmersive) {
         btnExitImmersive.hidden = !isImmersive;
       }
+      if (menuImmersiveBtn) {
+        menuImmersiveBtn.classList.toggle("is-immersive-on", isImmersive);
+        menuImmersiveBtn.setAttribute("aria-pressed", String(isImmersive));
+      }
+      if (menuImmersiveLabel) {
+        menuImmersiveLabel.textContent = isImmersive
+          ? "Exit Immersive Stage"
+          : "Enter Immersive Stage";
+      }
+      if (menuImmersiveBadge) {
+        menuImmersiveBadge.textContent = isImmersive ? "Active \u00B7 Esc" : "Window";
+      }
     }
 
     function updateCvdButtons() {
@@ -2161,6 +2324,12 @@
     if (btnWindow) btnWindow.addEventListener("click", () => setImmersion(false));
     if (btnImmersive) btnImmersive.addEventListener("click", () => setImmersion(true));
     if (btnExitImmersive) btnExitImmersive.addEventListener("click", () => setImmersion(false));
+    if (menuImmersiveBtn) {
+      menuImmersiveBtn.addEventListener("click", () => {
+        setImmersion(!isImmersive);
+        setDropdownOpen(false);
+      });
+    }
 
     document.querySelectorAll("[data-cvd-choice]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2185,6 +2354,11 @@
       toggleReducedMotion.addEventListener("change", (e) => {
         reducedMotion = Boolean(e.target.checked);
         shell.dataset.reducedMotion = String(reducedMotion);
+        if (reducedMotion) {
+          stopSuiteCardRevolver();
+        } else if (activeIndex === 0) {
+          startSuiteCardRevolver();
+        }
       });
     }
 

@@ -1621,3 +1621,90 @@ test("Track B (v1.0.1): docs.html signed byte-count sync, canonical custom-domai
     assert.ok(issText.includes('#define AppUpdatesURL "https://apollo.likulabs.com/#download"'));
   }
 });
+
+test("G23P5-01.4: app-specific 1200x630 Open Graph PNGs and revolving /og/apollo.png Pages Worker", async () => {
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ogAssets = [
+    "assets/og/apollo-daw-1.png",
+    "assets/og/apollo-daw-2.png",
+    "assets/og/apollo-daw-3.png",
+    "assets/og/apollo-daw-4.png",
+    "assets/og/apollo-daw-5.png",
+    "assets/og/apollo-radio.png",
+    "assets/og/apollo-docs.png"
+  ];
+  for (const rel of ogAssets) {
+    const buf = fs.readFileSync(path.join(SITE_DIR, rel));
+    assert.ok(buf.length > 20_000, `OG asset too small: ${rel}`);
+    assert.deepEqual(buf.subarray(0, 8), pngMagic, `Invalid PNG magic in ${rel}`);
+    assert.equal(buf.readUInt32BE(16), 1200, `${rel} width must be 1200`);
+    assert.equal(buf.readUInt32BE(20), 630, `${rel} height must be 630`);
+  }
+
+  const indexHtml = readSiteFile("index.html");
+  assert.ok(indexHtml.includes('property="og:image" content="https://apollo.likulabs.com/og/apollo.png"'));
+  assert.ok(indexHtml.includes('name="twitter:image" content="https://apollo.likulabs.com/og/apollo.png"'));
+  assert.ok(indexHtml.includes('name="twitter:card" content="summary_large_image"'));
+
+  const radioHtml = readSiteFile("radio.html");
+  assert.ok(radioHtml.includes('property="og:image" content="https://apollo.likulabs.com/assets/og/apollo-radio.png"'));
+  assert.ok(radioHtml.includes('name="twitter:image" content="https://apollo.likulabs.com/assets/og/apollo-radio.png"'));
+
+  const docsHtml = readSiteFile("docs.html");
+  assert.ok(docsHtml.includes('property="og:image" content="https://apollo.likulabs.com/assets/og/apollo-docs.png"'));
+  assert.ok(docsHtml.includes('name="twitter:image" content="https://apollo.likulabs.com/assets/og/apollo-docs.png"'));
+
+  for (const page of ["support.html", "success.html"]) {
+    const html = readSiteFile(page);
+    assert.ok(html.includes('property="og:image"'), `${page} must declare og:image`);
+    assert.ok(html.includes('name="twitter:card" content="summary_large_image"'), `${page} must declare twitter:card`);
+  }
+
+  // Test Cloudflare Pages Advanced Mode _worker.js rotation & routing
+  const workerMod = await import(new URL("./_worker.js", import.meta.url));
+  const { selectApolloOgViewIndex } = workerMod;
+  const worker = workerMod.default;
+  const tenMin = 10 * 60 * 1000;
+
+  assert.equal(selectApolloOgViewIndex(new URL("https://apollo.likulabs.com/og/apollo.png"), 0), 0);
+  assert.equal(selectApolloOgViewIndex(new URL("https://apollo.likulabs.com/og/apollo.png"), tenMin), 1);
+  assert.equal(selectApolloOgViewIndex(new URL("https://apollo.likulabs.com/og/apollo.png"), tenMin * 4), 4);
+  assert.equal(selectApolloOgViewIndex(new URL("https://apollo.likulabs.com/og/apollo.png"), tenMin * 5), 0);
+  assert.equal(selectApolloOgViewIndex(new URL("https://apollo.likulabs.com/og/apollo.png?view=3"), 0), 2);
+  assert.equal(selectApolloOgViewIndex(new URL("https://apollo.likulabs.com/og/apollo.png?view=5"), 0), 4);
+
+  const fetchedUrls = [];
+  const fakeAssets = {
+    async fetch(req) {
+      const u = new URL(req.url);
+      fetchedUrls.push(`${req.method} ${u.pathname}`);
+      if (u.pathname.startsWith("/assets/og/apollo-daw-")) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+          status: 200,
+          headers: { "Content-Type": "image/png" }
+        });
+      }
+      return new Response("ok-static", { status: 200 });
+    }
+  };
+
+  const ogGet = await worker.fetch(new Request("https://apollo.likulabs.com/og/apollo.png?view=4"), { ASSETS: fakeAssets });
+  assert.equal(ogGet.status, 200);
+  assert.equal(ogGet.headers.get("Content-Type"), "image/png");
+  assert.equal(ogGet.headers.get("X-Apollo-Og-View"), "4/5");
+  assert.match(ogGet.headers.get("Cache-Control") || "", /max-age=300/);
+  assert.equal((await ogGet.arrayBuffer()).byteLength, 4);
+
+  const ogHead = await worker.fetch(new Request("https://apollo.likulabs.com/og/apollo.png?view=2", { method: "HEAD" }), { ASSETS: fakeAssets });
+  assert.equal(ogHead.status, 200);
+  assert.equal(ogHead.headers.get("X-Apollo-Og-View"), "2/5");
+  assert.equal((await ogHead.arrayBuffer()).byteLength, 0);
+
+  const staticRes = await worker.fetch(new Request("https://apollo.likulabs.com/radio.html"), { ASSETS: fakeAssets });
+  assert.equal(await staticRes.text(), "ok-static");
+  assert.deepEqual(fetchedUrls, [
+    "GET /assets/og/apollo-daw-4.png",
+    "HEAD /assets/og/apollo-daw-2.png",
+    "GET /radio.html"
+  ]);
+});
