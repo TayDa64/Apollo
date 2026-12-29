@@ -31,20 +31,53 @@ export interface Env {
   GEMINI_API_KEY?: string;
 }
 
+export interface SlideMetricRecord {
+  value: string;
+  label: string;
+  delta?: string;
+}
+
+export interface SlideChartRecord {
+  title?: string;
+  type: "bar" | "progress";
+  items: Array<{ label: string; value: number; unit?: string }>;
+}
+
 export interface SlideRecord {
   id?: string;
   kind?: "authored-slide" | "imported-image" | "live-capture";
-  template?: "title" | "title-body" | "image-caption" | "two-column" | "code-focus" | "notes-only";
+  template?:
+    | "title"
+    | "title-body"
+    | "image-caption"
+    | "two-column"
+    | "code-focus"
+    | "metrics"
+    | "quote"
+    | "notes-only";
   title: string;
   subtitle: string;
+  eyebrow?: string;
   body?: string;
   bullets?: string[];
   code?: string;
+  callout?: string;
+  quoteAuthor?: string;
+  quoteRole?: string;
+  metrics?: SlideMetricRecord[];
+  chart?: SlideChartRecord;
   notes: string;
   cue: string;
   coverSrc?: string;
   src?: string;
   posterSrc?: string;
+  theme?: "likulabs" | "warm-editorial" | "studio-slate" | "chalkboard-lesson" | "crisp-paper" | "midnight-stage";
+  align?: "left" | "center";
+  titleScale?: "standard" | "display" | "compact";
+  backdrop?: "none" | "glow" | "dots" | "grid";
+  imageFit?: "contain" | "cover";
+  transition?: "smooth" | "slide" | "zoom" | "none";
+  showSlideNumber?: boolean;
 }
 
 const MAX_SLIDES_COUNT = 60;
@@ -72,8 +105,23 @@ const VALID_SLIDE_TEMPLATES = new Set([
   "image-caption",
   "two-column",
   "code-focus",
+  "metrics",
+  "quote",
   "notes-only",
 ]);
+const VALID_SLIDE_THEMES = new Set([
+  "likulabs",
+  "warm-editorial",
+  "studio-slate",
+  "chalkboard-lesson",
+  "crisp-paper",
+  "midnight-stage",
+]);
+const VALID_SLIDE_ALIGNS = new Set(["left", "center"]);
+const VALID_TITLE_SCALES = new Set(["standard", "display", "compact"]);
+const VALID_BACKDROPS = new Set(["none", "glow", "dots", "grid"]);
+const VALID_IMAGE_FITS = new Set(["contain", "cover"]);
+const VALID_TRANSITIONS = new Set(["smooth", "slide", "zoom", "none"]);
 
 function isOriginAllowed(origin: string): boolean {
   if (!origin) return false;
@@ -185,6 +233,74 @@ function normalizeAndValidateSlides(
     }
     if (typeof obj.code === "string" && obj.code.length > 0) {
       slide.code = obj.code.slice(0, 8000);
+    }
+    if (typeof obj.eyebrow === "string" && obj.eyebrow.trim()) {
+      slide.eyebrow = obj.eyebrow.trim().slice(0, 80);
+    }
+    if (typeof obj.callout === "string" && obj.callout.trim()) {
+      slide.callout = obj.callout.trim().slice(0, 320);
+    }
+    if (typeof obj.quoteAuthor === "string" && obj.quoteAuthor.trim()) {
+      slide.quoteAuthor = obj.quoteAuthor.trim().slice(0, 120);
+    }
+    if (typeof obj.quoteRole === "string" && obj.quoteRole.trim()) {
+      slide.quoteRole = obj.quoteRole.trim().slice(0, 120);
+    }
+    if (Array.isArray(obj.metrics)) {
+      const metrics = obj.metrics
+        .slice(0, 4)
+        .map((m) => {
+          const rec = (m && typeof m === "object" ? m : {}) as Record<string, unknown>;
+          const value = String(rec.value || "").trim().slice(0, 32);
+          const label = String(rec.label || "").trim().slice(0, 80);
+          const delta = typeof rec.delta === "string" && rec.delta.trim() ? rec.delta.trim().slice(0, 40) : undefined;
+          return value || label ? { value, label, ...(delta ? { delta } : {}) } : null;
+        })
+        .filter((m): m is SlideMetricRecord => m !== null);
+      if (metrics.length > 0) slide.metrics = metrics;
+    }
+    if (obj.chart && typeof obj.chart === "object") {
+      const ch = obj.chart as Record<string, unknown>;
+      const chartType = ch.type === "progress" ? "progress" : "bar";
+      const rawItems = Array.isArray(ch.items) ? ch.items : [];
+      const items = rawItems
+        .slice(0, 8)
+        .map((entry) => {
+          const e = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+          const label = String(e.label || "").trim().slice(0, 48);
+          const num = Number(e.value);
+          const unit = typeof e.unit === "string" && e.unit.trim() ? e.unit.trim().slice(0, 12) : undefined;
+          return label && Number.isFinite(num) ? { label, value: Math.max(0, Math.min(1e9, num)), ...(unit ? { unit } : {}) } : null;
+        })
+        .filter((item): item is { label: string; value: number; unit?: string } => item !== null);
+      if (items.length > 0) {
+        slide.chart = {
+          ...(typeof ch.title === "string" && ch.title.trim() ? { title: ch.title.trim().slice(0, 100) } : {}),
+          type: chartType,
+          items,
+        };
+      }
+    }
+    if (typeof obj.theme === "string" && VALID_SLIDE_THEMES.has(obj.theme.trim())) {
+      slide.theme = obj.theme.trim() as SlideRecord["theme"];
+    }
+    if (typeof obj.align === "string" && VALID_SLIDE_ALIGNS.has(obj.align.trim())) {
+      slide.align = obj.align.trim() as SlideRecord["align"];
+    }
+    if (typeof obj.titleScale === "string" && VALID_TITLE_SCALES.has(obj.titleScale.trim())) {
+      slide.titleScale = obj.titleScale.trim() as SlideRecord["titleScale"];
+    }
+    if (typeof obj.backdrop === "string" && VALID_BACKDROPS.has(obj.backdrop.trim())) {
+      slide.backdrop = obj.backdrop.trim() as SlideRecord["backdrop"];
+    }
+    if (typeof obj.imageFit === "string" && VALID_IMAGE_FITS.has(obj.imageFit.trim())) {
+      slide.imageFit = obj.imageFit.trim() as SlideRecord["imageFit"];
+    }
+    if (typeof obj.transition === "string" && VALID_TRANSITIONS.has(obj.transition.trim())) {
+      slide.transition = obj.transition.trim() as SlideRecord["transition"];
+    }
+    if (typeof obj.showSlideNumber === "boolean") {
+      slide.showSlideNumber = obj.showSlideNumber;
     }
     if (coverSrc) slide.coverSrc = coverSrc;
     if (src) slide.src = src;

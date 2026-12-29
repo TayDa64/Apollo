@@ -800,3 +800,87 @@ test("SHOWOFF-API-07: /slide safely defaults non-numeric slideIndex and /sync re
   assert.deepEqual(roomAfter.room.activeHint, { title: "Keep me", body: "Valid hint" });
   assert.deepEqual(roomAfter.room.activeDrilldown, { title: "Keep drilldown", steps: ["Step 1"] });
 });
+
+test("SHOWOFF-API-08: rich Studio slide fields (themes, metrics, quotes, SVG charts, typography) persist cleanly and strip invalid enums", async () => {
+  const owner = { id: "user-rich", email: "presenter@likulabs.com", displayName: "Presenter" };
+  const env = createEnv(owner);
+  const headers = { "Content-Type": "application/json", Cookie: "likulabs_session=rich-ok" };
+
+  const createRes = await worker.fetch(
+    new Request("https://showoff-api.likulabs.com/v1/decks", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: "Rich Visual Deck",
+        mode: "presentation",
+        subjectTag: "Design",
+        slides: [
+          {
+            kind: "authored-slide",
+            template: "metrics",
+            title: "Q4 Growth Snapshot",
+            eyebrow: "EXECUTIVE METRICS",
+            theme: "chalkboard-lesson",
+            align: "left",
+            titleScale: "display",
+            backdrop: "dots",
+            transition: "slide",
+            showSlideNumber: true,
+            callout: "Retention rose 18% after hands-free live studio launched.",
+            metrics: [
+              { value: "98.4%", label: "Attendance Sync", delta: "+12%" },
+              { value: "2.4ms", label: "Gesture Latency", delta: "-40%" },
+            ],
+            chart: {
+              title: "Audience Engagement by Format",
+              type: "bar",
+              items: [
+                { label: "Live Polls", value: 84, unit: "%" },
+                { label: "Subject AI", value: 92, unit: "%" },
+              ],
+            },
+          },
+          {
+            kind: "authored-slide",
+            template: "quote",
+            title: "Great software gets out of the way of the speaker.",
+            quoteAuthor: "LikuLabs Studio",
+            quoteRole: "Design Principle",
+            theme: "invalid-theme-ignored",
+            backdrop: "bad-backdrop",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+
+  const fetchRes = await worker.fetch(
+    new Request(`https://showoff-api.likulabs.com/v1/decks/${created.id}`, { headers }),
+    env
+  );
+  assert.equal(fetchRes.status, 200);
+  const { deck } = await fetchRes.json();
+  assert.equal(deck.slides.length, 2);
+
+  const s0 = deck.slides[0];
+  assert.equal(s0.template, "metrics");
+  assert.equal(s0.theme, "chalkboard-lesson");
+  assert.equal(s0.eyebrow, "EXECUTIVE METRICS");
+  assert.equal(s0.titleScale, "display");
+  assert.equal(s0.backdrop, "dots");
+  assert.equal(s0.transition, "slide");
+  assert.equal(s0.showSlideNumber, true);
+  assert.equal(s0.metrics.length, 2);
+  assert.equal(s0.metrics[0].value, "98.4%");
+  assert.equal(s0.chart.type, "bar");
+  assert.equal(s0.chart.items[1].value, 92);
+
+  const s1 = deck.slides[1];
+  assert.equal(s1.template, "quote");
+  assert.equal(s1.quoteAuthor, "LikuLabs Studio");
+  assert.equal(s1.theme, undefined);
+  assert.equal(s1.backdrop, undefined);
+});
