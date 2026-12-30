@@ -122,6 +122,7 @@ const {
 const {
   CANONICAL_BUDGET_ROWS,
   basisLabel,
+  cityBudgetScreenNote,
   fiscalYearLabel,
   fundScopeLabel,
 } = loadTsModule(path.join(CIVICPULSE_DIR, "src/data/canonicalBudget.ts"));
@@ -383,7 +384,7 @@ for (const city of cities) {
     city.licensing ? JSON.stringify(city.licensing) : null,
     city.rentStabilizationOrdinance ? JSON.stringify(city.rentStabilizationOrdinance) : null,
     JSON.stringify(city.safetyNetPartners || []),
-    pointer?.note || null,
+    pointer?.note || cityBudgetScreenNote(city.id) || null,
     null,
   ]));
 }

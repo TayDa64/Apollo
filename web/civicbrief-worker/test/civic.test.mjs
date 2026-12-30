@@ -349,6 +349,18 @@ test("CIVIC-API-05: Legistar events, meeting briefs, comment drafts, proposal pr
   assert.equal(measData.measures.length, 14);
   assert.ok(measData.measures.some((m) => (m.sections || []).length > 0));
   assert.ok(measData.measures.some((m) => (m.results || []).length > 0));
+
+  for (const townId of ["paradise", "truckee"]) {
+    const townEvRes = await worker.fetch(new Request(`https://civic-api.likulabs.com/v1/events/${townId}`), env);
+    assert.equal(townEvRes.status, 200);
+    const townEvData = await townEvRes.json();
+    assert.equal(townEvData.jurisdictionId, townId);
+    assert.ok(townEvData.events.length > 0, `${townId} should have Town Council meetings`);
+    assert.ok(
+      townEvData.events.some((ev) => /town council/i.test(String(ev.body_name || ""))),
+      `${townId} events should include Town Council body`
+    );
+  }
 });
 
 test("CIVIC-API-06: budget, ledger rollup, proposals, state cash, and filings return canonical records", async () => {
@@ -361,6 +373,16 @@ test("CIVIC-API-06: budget, ledger rollup, proposals, state cash, and filings re
   assert.equal(bData.ledger, "packed");
   assert.equal(bData.unit, "usd");
   assert.ok(bData.rows.length > 0);
+
+  for (const scoCity of ["paradise", "truckee"]) {
+    const scoRes = await worker.fetch(new Request(`https://civic-api.likulabs.com/v1/budget/${scoCity}`), env);
+    assert.equal(scoRes.status, 200);
+    const scoData = await scoRes.json();
+    assert.equal(scoData.jurisdictionId, scoCity);
+    assert.equal(scoData.ledger, "packed");
+    assert.ok(scoData.rows.some((r) => r.fiscal_year === 2025 && r.basis === "actual_reported"));
+    assert.match(scoData.note, /fiscal years ending 2022, 2023, 2024, and 2025/);
+  }
 
   const lRes = await worker.fetch(new Request("https://civic-api.likulabs.com/v1/ledger/sc_county?rollup=true"), env);
   assert.equal(lRes.status, 200);
