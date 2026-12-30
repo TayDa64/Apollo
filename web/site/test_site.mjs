@@ -1707,4 +1707,19 @@ test("G23P5-01.4: app-specific 1200x630 Open Graph PNGs and revolving /og/apollo
     "HEAD /assets/og/apollo-daw-2.png",
     "GET /radio.html"
   ]);
+
+  // Verify hardened HTTP security headers on both dynamic OG route and static passthrough
+  for (const res of [ogGet, ogHead, staticRes]) {
+    assert.match(res.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+    assert.match(res.headers.get("Content-Security-Policy") || "", /default-src 'self'/);
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(res.headers.get("X-Frame-Options"), "DENY");
+    assert.equal(res.headers.get("Referrer-Policy"), "strict-origin-when-cross-origin");
+    assert.match(res.headers.get("Permissions-Policy") || "", /camera=\(\)/);
+  }
+
+  const headersFile = readSiteFile("_headers");
+  assert.ok(headersFile.includes("Strict-Transport-Security: max-age=31536000"));
+  assert.ok(headersFile.includes("Content-Security-Policy:"));
+  assert.ok(headersFile.includes("Permissions-Policy:"));
 });

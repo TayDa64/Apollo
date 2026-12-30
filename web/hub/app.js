@@ -268,7 +268,7 @@
         "</svg>",
       heroTitle: "CivicBrief \u2014 Clear civic briefs, without the noise.",
       heroBody:
-        "Powered by CivicPulse for participating Santa Clara County communities \u2014 uniting jurisdiction map context, anonymous multi-benefit screening, rent-protection guidance, and grounded public source pointers.",
+        "Powered by CivicPulse across 176 California cities and 35 counties \u2014 uniting map-first municipal agendas, autonomous Cloudflare updates, anonymous multi-benefit & rent-protection screening, and EXIF-scrubbed 311 civic notes.",
       primaryCta: { label: "Open civicbrief.likulabs.com \u2192", href: "https://civicbrief.likulabs.com" },
       secondaryCta: { label: "Inspect Brief Lenses", action: "focus-civic-stage" }
     }
@@ -494,24 +494,16 @@
     },
     {
       code: "02",
-      title: "3-Window Speaker View",
-      summary: "Hold Peace to expand Slides, Private Speaker Notes, and Live Q&A simultaneously — raise 1, 2, or 3 fingers to focus a window while broadcast viewers see your camera.",
+      title: "3-Window Speaker View & Gestures",
+      summary: "Hold Peace to expand Slides, Private Notes, and Live Q&A simultaneously \u2014 raise 1, 2, or 3 fingers to focus a window, swipe to pace slides, and summon Q&A/Poll LEDs with 100% local in-browser hand tracking.",
       meta: "Smart Privacy Split",
       previewSrc: "assets/previews/presenter-builder-overview.png",
-      previewCaption: "3-Window Speaker View with numbered channels, private notes, live Q&A, and Clean Broadcast Output."
+      previewCaption: "3-Window Speaker View with 21-landmark local hand gestures, passive notification LEDs, and Clean Broadcast Output."
     },
     {
       code: "03",
-      title: "Hands-Free Gestures & LEDs",
-      summary: "Swipe to pace slides, pause with Open Palm, and summon color-coded Q&A, Poll, and AI stage modals with a single finger — zero clickers required.",
-      meta: "Look Ma, No Clickers",
-      previewSrc: "assets/previews/presenter-builder-overview.png",
-      previewCaption: "21-landmark hand gesture controls, passive stage notification LEDs, and guided stream setup."
-    },
-    {
-      code: "04",
       title: "Audience Companion & AI Q&A",
-      summary: "Attendees scan the room QR to follow slides live, vote in polls, raise hands, and ask Subject AI or escalate questions directly to the stage.",
+      summary: "Attendees join via anonymous 6-character room codes or QR to follow slides live, vote in polls, raise hands, and ask Subject AI or escalate questions directly to the stage.",
       meta: "Dedicated Subdomain",
       previewSrc: "assets/previews/audience-poll-and-questions.png",
       previewCaption: "Live audience companion synchronized via WebSockets with polls, Q&A, reactions, and Subject AI."
@@ -520,28 +512,28 @@
 
   const CIVIC_LENSES = {
     brief: {
-      label: "Resident Portal & Map",
+      label: "California Map-First Hub",
       glyph: "\u25CF",
-      headline: "Jurisdiction-aware civic resources and approximate map layers in one calm portal.",
-      note: "Select participating Santa Clara County communities or resolve by five-digit ZIP without silent boundary guessing.",
-      previewSrc: "assets/previews/resident-dashboard.png",
-      previewCaption: "CivicBrief / CivicPulse resident portal with active jurisdiction switcher and approximate map layers."
+      headline: "Map-first civic intelligence across 176 California cities and 35 counties.",
+      note: "Filter counties and cities hierarchically, track official council agendas and budgets refreshed via autonomous Cloudflare workflows, and ask the cited Civic AI Advisor.",
+      previewSrc: "assets/previews/civicbrief-map-hub.png",
+      previewCaption: "CivicBrief map-first workspace across 176 California cities with cascading county/city switcher and official links."
     },
     signals: {
-      label: "Anonymous Benefit Passport",
+      label: "Benefits & Rent Protection",
       glyph: "\u25C6",
-      headline: "Browser-local presumptive multi-benefit screening without collecting names, SSNs, or emails.",
-      note: "Calculates preliminary assistance program matches in your browser with explicit non-agency verification guidance.",
+      headline: "Browser-local multi-benefit screening and 13 California local Rent Stabilization Ordinances.",
+      note: "Calculates preliminary assistance matches anonymously in your browser with official municipal Rent Board pointers and zero ad tracking.",
       previewSrc: "assets/previews/benefit-passport-los-altos.png",
-      previewCaption: "Anonymous presumptive eligibility passport example for Los Altos ZIP 94022."
+      previewCaption: "Anonymous presumptive eligibility passport and California local rent stabilization coverage."
     },
     preview: {
-      label: "Dedicated Subdomain",
+      label: "311 Notes & Spatial Boundary",
       glyph: "\u25D0",
-      headline: "Explore the interactive walkthrough and client-side screener on civicbrief.likulabs.com.",
-      note: "Full CivicBrief product experience with shared LikuLabs Liquid Glass navigation, accessibility modes, and unified SSO.",
-      previewSrc: "assets/previews/resident-dashboard.png",
-      previewCaption: "Open civicbrief.likulabs.com for the complete interactive jurisdiction, screener, and tenant-draft walkthrough."
+      headline: "EXIF-scrubbed civic incident notes paired with approximate municipal boundary inspection.",
+      note: "Uploaded civic photos are stripped of GPS and camera EXIF metadata client-side, keeping personal civic notes strictly separate from official public records.",
+      previewSrc: "assets/previews/civicbrief-311-boundary.png",
+      previewCaption: "CivicBrief 311 workspace with client-side EXIF scrubbing and spatial boundary context."
     }
   };
 
@@ -1429,7 +1421,13 @@
       const pal = getPalette(app);
 
       if (app.id === "studio") {
-        const cards = APPS.slice(1)
+        const seenSuiteIds = new Set();
+        const uniqueSuiteApps = APPS.slice(1).filter((item) => {
+          if (!item || !item.id || seenSuiteIds.has(item.id)) return false;
+          seenSuiteIds.add(item.id);
+          return true;
+        });
+        const cards = uniqueSuiteApps
           .map((item, offset) => {
             const p = getPalette(item);
             const statusText =

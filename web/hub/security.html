@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security &amp; Privacy Trust — LikuLabs</title>
+  <meta name="description" content="How LikuLabs protects subscriber payments, classroom sessions, local audio studios, and civic uploads across Apollo, Showoff, and CivicBrief." />
+  <meta name="theme-color" content="#F3F6FB" />
+  <link rel="canonical" href="https://www.likulabs.com/security.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="LikuLabs" />
+  <meta property="og:url" content="https://www.likulabs.com/security.html" />
+  <meta property="og:title" content="Security &amp; Privacy Trust — LikuLabs" />
+  <meta property="og:description" content="Stripe PCI-DSS Level 1 payment isolation, local-first privacy across Apollo, Showoff, and CivicBrief, live HTTP security headers, and honest compliance scope." />
+  <meta property="og:image" content="https://www.likulabs.com/assets/og/likulabs-hub.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:site" content="@likulabs" />
+  <meta name="twitter:title" content="Security &amp; Privacy Trust — LikuLabs" />
+  <meta name="twitter:description" content="Stripe PCI-DSS Level 1 payment isolation, local-first privacy across Apollo, Showoff, and CivicBrief, and transparent security posture." />
+  <meta name="twitter:image" content="https://www.likulabs.com/assets/og/likulabs-hub.png" />
+  <link rel="icon" type="image/svg+xml" href="assets/likulabs-mark.svg" />
+  <link rel="stylesheet" href="styles.css?v=20261230a" />
+</head>
+<body>
+  <a class="skip-link" href="#main-stage">Skip to security overview</a>
+
+  <!-- SVG Color-Vision Simulation Matrices (Machado et al.) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <filter id="cvd-protanopia">
+        <feColorMatrix type="matrix" values="
+          0.152286 1.052583 -0.204868 0 0
+          0.114503 0.786281  0.099216 0 0
+         -0.003882 -0.048116 1.051998 0 0
+          0 0 0 1 0" />
+      </filter>
+      <filter id="cvd-deuteranopia">
+        <feColorMatrix type="matrix" values="
+          0.367322 0.860646 -0.227968 0 0
+          0.280085 0.672501  0.047413 0 0
+         -0.011820 0.042940  0.968881 0 0
+          0 0 0 1 0" />
+      </filter>
+      <filter id="cvd-tritanopia">
+        <feColorMatrix type="matrix" values="
+          1.255528 -0.076749 -0.178779 0 0
+         -0.078411  0.930809  0.147602 0 0
+          0.004733  0.691367  0.303900 0 0
+          0 0 0 1 0" />
+      </filter>
+    </defs>
+  </svg>
+
+  <div
+    id="likulabs-shell"
+    class="hub-shell"
+    data-app="studio"
+    data-theme-pref="pastel"
+    data-resolved-theme="pastel"
+    data-immersion="window"
+    data-reduced-transparency="false"
+    data-reduced-motion="false"
+  >
+    <canvas id="ambient-canvas" aria-hidden="true"></canvas>
+
+    <!-- Floating Top Liquid Glass Navigation Layer -->
+    <header class="hub-header">
+      <div class="hub-header-inner">
+        <div class="brand-menu-anchor">
+          <button
+            type="button"
+            id="brand-menu-btn"
+            class="liquid-glass brand-pill"
+            aria-expanded="false"
+            aria-controls="brand-dropdown"
+            aria-haspopup="true"
+          >
+            <span class="brand-emblem" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="3" width="7.5" height="7.5" rx="2.2" fill="currentColor" />
+                <rect x="13.5" y="3" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.72" />
+                <rect x="3" y="13.5" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.72" />
+                <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2.2" fill="currentColor" opacity="0.44" />
+              </svg>
+            </span>
+            <span class="brand-text">
+              <span class="brand-title">LikuLabs</span>
+              <span class="brand-subtitle" id="top-context-label">Security &amp; Privacy Trust</span>
+            </span>
+            <svg id="brand-chevron" class="brand-chevron" width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <div
+            id="brand-dropdown"
+            class="brand-dropdown"
+            hidden
+            role="dialog"
+            aria-label="LikuLabs Studio Menu"
+          >
+            <div class="menu-nav-list" role="menu">
+              <button type="button" data-menu-panel="settings" class="menu-nav-btn is-active" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M10 3V5M10 15V17M3 10H5M15 10H17M5.05 5.05L6.46 6.46M13.54 13.54L14.95 14.95M14.95 5.05L13.54 6.46M6.46 13.54L5.05 14.95" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  </svg>
+                  <span>Settings</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-settings-badge">Pastel</span>
+              </button>
+
+              <button type="button" data-menu-panel="login" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="10" cy="6.8" r="3.2" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M4.2 16.2C5.2 13.6 7.3 12.2 10 12.2C12.7 12.2 14.8 13.6 15.8 16.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                  </svg>
+                  <span id="menu-login-label">Login</span>
+                </span>
+                <span class="menu-nav-meta" id="menu-login-badge">Sign In &middot; SSO</span>
+              </button>
+
+              <button type="button" data-menu-panel="about" class="menu-nav-btn" role="menuitem">
+                <span class="menu-nav-leading">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M10 9V13.8M10 6.5H10.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                  </svg>
+                  <span>About Us</span>
+                </span>
+                <span class="menu-nav-meta">LikuLabs Studio</span>
+              </button>
+            </div>
+
+            <div id="panel-settings" class="menu-panel">
+              <div class="setting-group">
+                <p class="setting-label">Appearance</p>
+                <div class="segmented-control segmented-4" role="radiogroup" aria-label="Appearance mode">
+                  <button type="button" data-theme-choice="pastel" class="seg-btn is-active" aria-checked="true" role="radio">Pastel</button>
+                  <button type="button" data-theme-choice="light" class="seg-btn" aria-checked="false" role="radio">Light</button>
+                  <button type="button" data-theme-choice="dark" class="seg-btn" aria-checked="false" role="radio">Dark</button>
+                  <button type="button" data-theme-choice="system" class="seg-btn" aria-checked="false" role="radio">System</button>
+                </div>
+              </div>
+
+              <div class="vision-section">
+                <p class="setting-label">Vision</p>
+                <div class="vision-grid" role="radiogroup" aria-label="Color vision preview">
+                  <button type="button" data-cvd-choice="normal" class="cvd-btn is-active" aria-checked="true" role="radio">Normal</button>
+                  <button type="button" data-cvd-choice="deuteranopia" class="cvd-btn" aria-checked="false" role="radio">Deuteranopia</button>
+                  <button type="button" data-cvd-choice="protanopia" class="cvd-btn" aria-checked="false" role="radio">Protanopia</button>
+                  <button type="button" data-cvd-choice="tritanopia" class="cvd-btn" aria-checked="false" role="radio">Tritanopia</button>
+                </div>
+
+                <label class="toggle-row">
+                  <span>Reduced Transparency</span>
+                  <input type="checkbox" id="toggle-reduced-transparency" />
+                </label>
+                <label class="toggle-row">
+                  <span>Reduced Motion</span>
+                  <input type="checkbox" id="toggle-reduced-motion" />
+                </label>
+              </div>
+            </div>
+
+            <div id="panel-login" class="menu-panel" hidden>
+              <div class="setting-group">
+                <p class="setting-label">LikuLabs Account</p>
+                <p class="menu-copy">
+                  Sign in with Google, GitHub, or email to stay connected across Apollo, Showoff, and CivicBrief.
+                </p>
+              </div>
+            </div>
+
+            <div id="panel-about" class="menu-panel" hidden>
+              <div class="setting-group">
+                <p class="setting-label">About LikuLabs</p>
+                <p class="menu-copy">
+                  LikuLabs is an independent software studio crafting calm, local-first, accessible applications spanning music production, hands-free presenting, and clear civic insight.
+                </p>
+              </div>
+              <div class="menu-info-box">
+                <div class="menu-info-row">
+                  <span class="menu-info-key">Hub</span>
+                  <a class="menu-info-val" href="index.html">www.likulabs.com</a>
+                </div>
+                <div class="menu-info-row">
+                  <span class="menu-info-key">Support</span>
+                  <a class="menu-info-val" href="mailto:support@likulabs.com">support@likulabs.com</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Suite Navigation Links (Unified Liquid Glass Capsule) -->
+        <nav class="dock-nav" aria-label="LikuLabs Suite Navigation">
+          <div class="liquid-glass dock-viewport">
+            <div class="liquid-dock">
+              <a class="dock-tab" href="index.html">LikuLabs</a>
+              <a class="dock-tab" href="https://apollo.likulabs.com">Apollo</a>
+              <a class="dock-tab" href="https://showoff.likulabs.com">Showoff</a>
+              <a class="dock-tab" href="https://civicbrief.likulabs.com">CivicBrief</a>
+            </div>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main-stage" class="hub-main">
+      <div class="stage-wrap">
+        <section class="spatial-window" aria-labelledby="security-heading">
+          <div class="hero-header">
+            <div class="hero-copy">
+              <div class="hero-meta-row">
+                <span class="app-pill">&#9670; Trust &amp; Architecture</span>
+                <span class="hero-domain">www.likulabs.com/security</span>
+              </div>
+              <h1 id="security-heading" class="hero-title">Security &amp; Privacy by Design.</h1>
+              <p class="hero-body">
+                Every LikuLabs application is engineered to keep sensitive media on your own device, isolate payments
+                strictly on Stripe, enforce hardened HTTP security headers at the Cloudflare edge, and tell you plainly
+                what each app is &mdash; and is not &mdash; built to store.
+              </p>
+            </div>
+            <div class="hero-actions">
+              <a class="btn btn-secondary" href="index.html">&larr; Back to LikuLabs Hub</a>
+              <a class="btn btn-primary" href="mailto:support@likulabs.com">Contact Security Support</a>
+            </div>
+          </div>
+
+          <!-- Section 1: Core Security Controls -->
+          <div class="trust-section">
+            <div class="section-bar">
+              <h2 class="section-kicker">01 &middot; Payments, Transport &amp; Account Isolation</h2>
+              <span class="section-caption">Serverless Cloudflare edge &middot; zero third-party ad trackers</span>
+            </div>
+
+            <div class="trust-grid">
+              <article class="stage-card trust-card">
+                <span class="app-pill">PCI-DSS Level 1</span>
+                <h3 class="trust-card-title">Payments Isolated on Stripe</h3>
+                <p class="trust-card-copy">
+                  All checkout sessions, invoicing, tax calculation, and subscription management run 100% on
+                  <strong>Stripe</strong>. LikuLabs servers never receive, transmit, or store raw credit card numbers.
+                </p>
+              </article>
+
+              <article class="stage-card trust-card">
+                <span class="app-pill">Cloudflare Edge &amp; WAF</span>
+                <h3 class="trust-card-title">Strict Transport &amp; CSP Hardening</h3>
+                <p class="trust-card-copy">
+                  Every production origin enforces HTTPS over TLS 1.3 with HSTS preload, tailored Content Security
+                  Policy (CSP), <code>nosniff</code>, strict <code>Referrer-Policy</code>, app-scoped
+                  <code>Permissions-Policy</code>, and Cloudflare DDoS/WAF mitigation.
+                </p>
+              </article>
+
+              <article class="stage-card trust-card">
+                <span class="app-pill">Unified Identity</span>
+                <h3 class="trust-card-title">Hardened SSO &amp; Signed Releases</h3>
+                <p class="trust-card-copy">
+                  Shared <code>.likulabs.com</code> sessions use <code>HttpOnly</code>, <code>Secure</code>,
+                  <code>SameSite=Lax</code> cookies, salted password hashing, and PKCE OAuth. Desktop installers and
+                  model packs are verified against signed SHA-256 manifests at
+                  <code>api.likulabs.com/v1/manifest</code>.
+                </p>
+              </article>
+            </div>
+          </div>
+
+          <!-- Section 2: Privacy-by-Design Across the 3 Unique Suite Apps -->
+          <div class="trust-section">
+            <div class="section-bar">
+              <h2 class="section-kicker">02 &middot; Privacy-by-Design Across the LikuLabs Suite</h2>
+              <span class="section-caption">SOC 2-aligned least-privilege architecture &middot; classroom/FERPA-friendly</span>
+            </div>
+
+            <div class="trust-suite-list">
+              <article class="stage-card trust-suite-row" data-trust-app="apollo">
+                <div class="trust-app-head">
+                  <h3 class="trust-app-name">Apollo</h3>
+                  <a class="trust-app-domain" href="https://apollo.likulabs.com">apollo.likulabs.com</a>
+                </div>
+                <p class="trust-card-copy">
+                  <strong>Local-first audio &amp; on-device neural inference.</strong> Your DAW projects, MIDI
+                  arrangements, recorded audio stems, 16-Pad chops, and local Gemma 4 / ACE-Step models run directly on
+                  your Windows hardware with zero cloud lock-in and zero model training on user audio. Paid licenses
+                  validate via a non-PII one-way hashed machine ID with a 30-day offline grace window.
+                </p>
+              </article>
+
+              <article class="stage-card trust-suite-row" data-trust-app="showoff">
+                <div class="trust-app-head">
+                  <h3 class="trust-app-name">Showoff</h3>
+                  <a class="trust-app-domain" href="https://showoff.likulabs.com">showoff.likulabs.com</a>
+                </div>
+                <p class="trust-card-copy">
+                  <strong>100% local in-browser camera &amp; classroom privacy.</strong> Webcam feeds and 21-landmark
+                  hand-gesture recognition execute entirely inside the presenter&rsquo;s browser &mdash; raw video
+                  frames never leave the presenter&rsquo;s device. Students and attendees join live rooms via anonymous
+                  6-character room codes with zero required student accounts and zero ad tracking, supporting
+                  classroom and FERPA-conscious instruction.
+                </p>
+              </article>
+
+              <article class="stage-card trust-suite-row" data-trust-app="civicbrief">
+                <div class="trust-app-head">
+                  <h3 class="trust-app-name">CivicBrief</h3>
+                  <a class="trust-app-domain" href="https://civicbrief.likulabs.com">civicbrief.likulabs.com</a>
+                </div>
+                <p class="trust-card-copy">
+                  <strong>EXIF-scrubbed civic uploads &amp; strict data separation.</strong> Photos attached to civic
+                  incident notes automatically undergo client-side EXIF metadata scrubbing (removing GPS coordinates
+                  and camera headers) before upload. Public municipal records (council agendas, budgets, and local
+                  rent-protection schedules) remain strictly separated from private user notes, and multi-benefit
+                  screening runs anonymously in your browser.
+                </p>
+              </article>
+            </div>
+          </div>
+
+          <!-- Section 3: Live HTTP Security Header Posture -->
+          <div class="trust-section">
+            <div class="section-bar">
+              <h2 class="section-kicker">03 &middot; Live HTTP Security Headers Across All 4 Origins</h2>
+              <span class="section-caption">Enforced on every production deployment</span>
+            </div>
+
+            <div class="trust-table-wrap">
+              <table class="trust-headers-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Origin</th>
+                    <th scope="col">Transport &amp; Framing</th>
+                    <th scope="col">Permissions-Policy Scope</th>
+                    <th scope="col">Content-Security-Policy Posture</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>www.likulabs.com</code></td>
+                    <td><code>HSTS preload</code> &middot; <code>X-Frame-Options: DENY</code></td>
+                    <td><code>camera=(), microphone=(), geolocation=()</code></td>
+                    <td>Strict <code>script-src 'self'</code> (zero inline scripts), LikuLabs API/Auth connect only</td>
+                  </tr>
+                  <tr>
+                    <td><code>apollo.likulabs.com</code></td>
+                    <td><code>HSTS preload</code> &middot; <code>X-Frame-Options: DENY</code></td>
+                    <td><code>camera=(), microphone=(), geolocation=()</code></td>
+                    <td>Scoped to LikuLabs API/Auth/Radio streams &amp; Stripe Checkout navigation</td>
+                  </tr>
+                  <tr>
+                    <td><code>showoff.likulabs.com</code></td>
+                    <td><code>HSTS preload</code> &middot; <code>SAMEORIGIN</code> / LikuLabs frames</td>
+                    <td><code>camera=(self), display-capture=(self), microphone=()</code></td>
+                    <td>Local WASM gesture engine + <code>showoff-api.likulabs.com</code> WebSockets</td>
+                  </tr>
+                  <tr>
+                    <td><code>civicbrief.likulabs.com</code></td>
+                    <td><code>HSTS preload</code> &middot; <code>X-Frame-Options: DENY</code></td>
+                    <td><code>geolocation=(self), camera=(self), microphone=()</code></td>
+                    <td>Scoped to <code>civic-api.likulabs.com</code>, Google Maps JS API, and vector/OSM tiles</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Section 4: Honest Compliance Scope -->
+          <div class="trust-section">
+            <div class="trust-scope-callout" role="note" aria-label="Compliance Scope and Transparency">
+              <h2 class="trust-scope-title">Honest Scope &amp; Compliance Transparency</h2>
+              <p class="trust-scope-copy">
+                LikuLabs believes subscriber trust starts with plain honesty. While our payment flow runs on Stripe
+                (PCI-DSS Level 1), our cloud services follow SOC 2-aligned least-privilege practices on Cloudflare, and
+                Showoff minimizes student data for classroom/FERPA-friendly use, <strong>LikuLabs applications are
+                creative, educational, and public-civic tools &mdash; not clinical or medical systems</strong>.
+              </p>
+              <p class="trust-scope-copy">
+                We do <strong>not</strong> hold or claim HIPAA certification and do not execute HIPAA Business
+                Associate Agreements (BAAs). Please do not enter Protected Health Information (PHI), medical records,
+                or Social Security Numbers into Apollo, Showoff, or CivicBrief.
+              </p>
+              <div class="trust-inline-links">
+                <a class="btn btn-secondary btn-sm" href="https://apollo.likulabs.com/privacy.html">Privacy Policy</a>
+                <a class="btn btn-secondary btn-sm" href="https://apollo.likulabs.com/terms.html">Terms &amp; EULA</a>
+                <a class="btn btn-secondary btn-sm" href="https://apollo.likulabs.com/refunds.html">14-Day Refunds</a>
+                <a class="btn btn-secondary btn-sm" href="mailto:support@likulabs.com">Report a Security Issue</a>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <footer class="hub-footer">
+          <div class="footer-group">
+            <span class="footer-brand">LikuLabs</span>
+            <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+          </div>
+          <div class="footer-group">
+            <a href="index.html">Studio Hub</a>
+            <a href="security.html" aria-current="page">Security &amp; Trust</a>
+            <a href="mailto:support@likulabs.com">support@likulabs.com</a>
+            <a href="https://apollo.likulabs.com/terms.html">Terms</a>
+            <a href="https://apollo.likulabs.com/privacy.html">Privacy</a>
+            <a href="https://apollo.likulabs.com/refunds.html">Refunds</a>
+          </div>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <script src="auth.js?v=20261230a" defer></script>
+  <script src="security.js?v=20261230a" defer></script>
+</body>
+</html>

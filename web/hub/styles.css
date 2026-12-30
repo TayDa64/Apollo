@@ -2286,3 +2286,159 @@ body.liku-auth-modal-open {
   flex-direction: column;
   gap: 12px;
 }
+
+/* ==========================================================================
+   Security & Privacy Trust Page (security.html)
+   ========================================================================== */
+.trust-section {
+  margin-top: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.trust-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+
+@media (min-width: 820px) {
+  .trust-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.trust-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trust-card .app-pill {
+  align-self: flex-start;
+}
+
+.trust-card-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--ink-primary);
+}
+
+.trust-card-copy {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.58;
+  color: var(--ink-secondary);
+}
+
+.trust-suite-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.trust-suite-row {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px 20px;
+  align-items: start;
+}
+
+@media (min-width: 760px) {
+  .trust-suite-row {
+    grid-template-columns: 220px 1fr;
+  }
+}
+
+.trust-app-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.trust-app-name {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.trust-app-domain {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--app-ink);
+}
+
+.trust-table-wrap {
+  overflow-x: auto;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--hairline);
+  background: var(--surface-card);
+}
+
+.trust-headers-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  text-align: left;
+}
+
+.trust-headers-table th,
+.trust-headers-table td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--hairline);
+  vertical-align: top;
+}
+
+.trust-headers-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.trust-headers-table th {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+  background: var(--surface-recessed);
+}
+
+.trust-headers-table code {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--app-ink);
+}
+
+.trust-scope-callout {
+  background: var(--app-tint);
+  border: 1px solid var(--app-tint-border);
+  border-radius: var(--radius-card);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trust-scope-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.trust-scope-copy {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.trust-inline-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}

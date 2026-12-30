@@ -11,9 +11,12 @@ const HUB_DIR = __dirname;
 
 const REQUIRED_FILES = [
   "index.html",
+  "security.html",
+  "security.js",
   "styles.css",
   "auth.js",
   "app.js",
+  "_headers",
   "assets/likulabs-mark.svg",
   "assets/apollo-logo.svg",
   "assets/audio/apollo-drums.mp3",
@@ -417,5 +420,61 @@ test("HUB-08: Studio Hub facelift removes hero Explore Apollo, places Immersive 
       assert.ok(slide.label && slide.src, `${id} preview slide needs label and src`);
       assert.ok(fs.existsSync(path.join(HUB_DIR, slide.src)), `Missing suite preview asset: ${slide.src}`);
     }
+  }
+});
+
+test("HUB-09: zero repeated cards in LikuLabs lineup, honest Security & Trust page, and strict _headers", () => {
+  const indexHtml = readHubFile("index.html");
+  const securityHtml = readHubFile("security.html");
+  const securityJs = readHubFile("security.js");
+  const headersRaw = readHubFile("_headers");
+  const js = readHubFile("app.js");
+
+  // 1. Lineup deduplication & zero repeated preview images across Showoff/CivicBrief tabs
+  const sandbox = { window: {} };
+  new vm.Script(js, { filename: "web/hub/app.js" }).runInNewContext(sandbox);
+  const hub = sandbox.window.LIKULABS_HUB;
+
+  const suiteApps = hub.APPS.slice(1);
+  assert.deepEqual(
+    Array.from(suiteApps, (a) => a.id),
+    ["apollo", "showoff", "civicbrief"],
+    "LikuLabs suite lineup must contain strictly the 3 unique apps with zero duplicates"
+  );
+  assert.equal(new Set(suiteApps.map((a) => a.id)).size, suiteApps.length);
+
+  const showoffImgs = hub.SHOWOFF_BEATS.map((b) => b.previewSrc);
+  assert.equal(new Set(showoffImgs).size, showoffImgs.length, "SHOWOFF_BEATS must not repeat preview images");
+
+  const civicImgs = Object.values(hub.CIVIC_LENSES).map((l) => l.previewSrc);
+  assert.equal(new Set(civicImgs).size, civicImgs.length, "CIVIC_LENSES must not repeat preview images");
+
+  // 2. Security & Trust page linked from hub About panel & footer, zero inline scripts, compiles cleanly
+  assert.ok(indexHtml.includes('href="security.html"'), "index.html must link to security.html");
+  assert.equal(/<script(?:\s[^>]*)?>\s*[^<\s]/.test(securityHtml), false, "security.html must contain zero inline scripts");
+  new vm.Script(securityJs, { filename: "web/hub/security.js" });
+
+  // 3. Honest trust posture: Stripe PCI-DSS Level 1, app privacy-by-design (strictly once each), honest non-HIPAA scope
+  assert.ok(securityHtml.includes("PCI-DSS Level 1"), "security.html must document Stripe PCI-DSS Level 1");
+  assert.ok(securityHtml.includes("EXIF"), "security.html must document CivicBrief EXIF scrubbing");
+  assert.ok(securityHtml.includes("6-character room codes"), "security.html must document Showoff anonymous room codes");
+  assert.ok(securityHtml.includes("FERPA"), "security.html must document classroom/FERPA-friendly privacy");
+  assert.ok(securityHtml.includes("Protected Health Information (PHI)"), "security.html must clearly state non-PHI scope");
+  assert.equal(/we are hipaa certified|hipaa-certified platform/i.test(securityHtml), false, "security.html must never falsely claim HIPAA certification");
+
+  const trustAppMatches = Array.from(securityHtml.matchAll(/data-trust-app="([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(trustAppMatches, ["apollo", "showoff", "civicbrief"], "security.html must list each suite app strictly once");
+
+  // 4. Hardened _headers for www.likulabs.com
+  for (const requiredHeader of [
+    "Strict-Transport-Security:",
+    "Content-Security-Policy:",
+    "script-src 'self'",
+    "X-Content-Type-Options: nosniff",
+    "X-Frame-Options: DENY",
+    "Referrer-Policy: strict-origin-when-cross-origin",
+    "Permissions-Policy:"
+  ]) {
+    assert.ok(headersRaw.includes(requiredHeader), `web/hub/_headers missing ${requiredHeader}`);
   }
 });
