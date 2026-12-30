@@ -360,6 +360,17 @@ test("CIVIC-API-05: Legistar events, meeting briefs, comment drafts, proposal pr
       townEvData.events.some((ev) => /town council/i.test(String(ev.body_name || ""))),
       `${townId} events should include Town Council body`
     );
+    if (townId === "paradise") {
+      const withItems = townEvData.events.find((ev) => ev.id === "civicclerk_paradise_1111") || townEvData.events[0];
+      const briefRes = await worker.fetch(
+        new Request(`https://civic-api.likulabs.com/v1/events/by-id/${encodeURIComponent(withItems.id)}/brief`),
+        env
+      );
+      assert.equal(briefRes.status, 200);
+      const briefData = await briefRes.json();
+      assert.match(briefData.brief, /Town Council/);
+      assert.ok((briefData.items || []).length > 0, "Paradise Town Council brief should include agenda items");
+    }
   }
 });
 
@@ -373,6 +384,8 @@ test("CIVIC-API-06: budget, ledger rollup, proposals, state cash, and filings re
   assert.equal(bData.ledger, "packed");
   assert.equal(bData.unit, "usd");
   assert.ok(bData.rows.length > 0);
+  assert.match(bData.note, /fiscal years ending 2022, 2023, and 2024/);
+  assert.doesNotMatch(bData.note, /fiscal years ending .*2025/);
 
   for (const scoCity of ["paradise", "truckee"]) {
     const scoRes = await worker.fetch(new Request(`https://civic-api.likulabs.com/v1/budget/${scoCity}`), env);
@@ -383,6 +396,18 @@ test("CIVIC-API-06: budget, ledger rollup, proposals, state cash, and filings re
     assert.ok(scoData.rows.some((r) => r.fiscal_year === 2025 && r.basis === "actual_reported"));
     assert.match(scoData.note, /fiscal years ending 2022, 2023, 2024, and 2025/);
   }
+
+  const novatoRes = await worker.fetch(new Request("https://civic-api.likulabs.com/v1/budget/novato"), env);
+  assert.equal(novatoRes.status, 200);
+  const novatoData = await novatoRes.json();
+  assert.match(novatoData.note, /fiscal years ending 2023, 2024, and 2025/);
+  assert.doesNotMatch(novatoData.note, /fiscal years ending .*2022/);
+
+  const woodlandRes = await worker.fetch(new Request("https://civic-api.likulabs.com/v1/budget/woodland"), env);
+  assert.equal(woodlandRes.status, 200);
+  const woodlandData = await woodlandRes.json();
+  assert.match(woodlandData.note, /fiscal years ending 2022, 2024, and 2025/);
+  assert.doesNotMatch(woodlandData.note, /fiscal years ending .*2023/);
 
   const lRes = await worker.fetch(new Request("https://civic-api.likulabs.com/v1/ledger/sc_county?rollup=true"), env);
   assert.equal(lRes.status, 200);
