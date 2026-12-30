@@ -28,5 +28,19 @@
       "binding": "AUTH_SERVICE",
       "service": "likulabs-auth-api"
     }
+  ],
+  "triggers": {
+    "crons": [
+      "0 17 * * MON-FRI",
+      "0 1 * * TUE-SAT",
+      "0 13 * * SUN"
+    ]
+  },
+  "workflows": [
+    {
+      "name": "civicbrief-official-sync",
+      "binding": "CIVIC_SYNC_WORKFLOW",
+      "class_name": "CivicSyncWorkflow"
+    }
   ]
 }

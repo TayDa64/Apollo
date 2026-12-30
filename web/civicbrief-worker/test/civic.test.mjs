@@ -4,7 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import worker from "../src/index.ts";
+import worker, { handleScheduledSync } from "../src/api.ts";
+import { CIVIC_SYNC_FEEDS } from "../src/sync/catalog.ts";
+import {
+  isFullCityCouncil,
+  isStaffName,
+  officialRecordUrl,
+  syncFeedBatch,
+} from "../src/sync/adapters.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_DIR = path.resolve(__dirname, "..");
@@ -38,6 +45,13 @@ function createMockD1() {
         },
       };
       return stmtApi;
+    },
+    async batch(stmts) {
+      const results = [];
+      for (const s of stmts) {
+        results.push(await s.run());
+      }
+      return results;
     },
   };
 }
@@ -708,5 +722,214 @@ test("CIVIC-API-09: /v1/config enforces strict AIza allowlist and rejects AQ. Ex
     assert.equal(bData.googleMapsApiKey, boundaryKey);
     assert.equal(bData.googleMapsEnabled, true);
     assert.equal(bData.googleMapsKeyStatus, "configured");
+  }
+});
+
+test("CIVIC-API-10: /v1/sync/status, protected /v1/admin/sync/trigger, and Cron Workflow routing", async () => {
+  const statusRes = await worker.fetch(new Request("https://civic-api.likulabs.com/v1/sync/status"), createEnv());
+  assert.equal(statusRes.status, 200);
+  const statusJson = await statusRes.json();
+  assert.equal(statusJson.ok, true);
+  assert.equal(statusJson.engine, "cloudflare-workflows");
+  assert.equal(statusJson.configuredFeeds, CIVIC_SYNC_FEEDS.length);
+  assert.ok(statusJson.configuredFeeds >= 62, "Expected at least 62 official CA feeds configured");
+  assert.ok(statusJson.coverage.cities_with_local_rso >= 13, "Expected >= 13 CA cities with verified local RSO");
+
+  // Unconfigured token returns 503
+  const uncfgRes = await worker.fetch(
+    new Request("https://civic-api.likulabs.com/v1/admin/sync/trigger", { method: "POST" }),
+    createEnv()
+  );
+  assert.equal(uncfgRes.status, 503);
+
+  // Wrong token returns 401
+  const createdInstances = [];
+  const workflowEnv = {
+    ...createEnv(),
+    SYNC_ADMIN_TOKEN: "test-admin-sync-secret-12345",
+    CIVIC_SYNC_WORKFLOW: {
+      async create(opts) {
+        createdInstances.push(opts);
+        return { id: opts.id, async status() { return { status: "queued" }; } };
+      },
+      async get(id) {
+        return { id, async status() { return { status: "complete" }; } };
+      },
+    },
+  };
+
+  const badAuthRes = await worker.fetch(
+    new Request("https://civic-api.likulabs.com/v1/admin/sync/trigger", {
+      method: "POST",
+      headers: { Authorization: "Bearer wrong-secret" },
+    }),
+    workflowEnv
+  );
+  assert.equal(badAuthRes.status, 401);
+
+  // Valid token returns 202 and starts Workflow instance
+  const okTriggerRes = await worker.fetch(
+    new Request("https://civic-api.likulabs.com/v1/admin/sync/trigger", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-admin-sync-secret-12345",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ scope: "meetings", cities: ["paradise", "truckee"] }),
+    }),
+    workflowEnv
+  );
+  assert.equal(okTriggerRes.status, 202);
+  const triggerData = await okTriggerRes.json();
+  assert.equal(triggerData.ok, true);
+  assert.equal(triggerData.scope, "meetings");
+  assert.equal(createdInstances.length, 1);
+  assert.deepEqual(createdInstances[0].params.cities, ["paradise", "truckee"]);
+
+  // Cron trigger routing: weekday -> meetings, Sunday -> all (meetings + SCO)
+  const weekdayRun = await handleScheduledSync({ cron: "0 17 * * MON-FRI", scheduledTime: Date.now() }, workflowEnv);
+  assert.equal(weekdayRun.ok, true);
+  assert.equal(weekdayRun.scope, "meetings");
+
+  const sundayRun = await handleScheduledSync({ cron: "0 13 * * SUN", scheduledTime: Date.now() }, workflowEnv);
+  assert.equal(sundayRun.ok, true);
+  assert.equal(sundayRun.scope, "all");
+
+  // Protected direct-to-D1 push ingest for Legistar/CivicClerk runners
+  const badPushRes = await worker.fetch(
+    new Request("https://civic-api.likulabs.com/v1/admin/sync/ingest", {
+      method: "POST",
+      headers: { Authorization: "Bearer wrong", "Content-Type": "application/json" },
+      body: JSON.stringify({ events: [] }),
+    }),
+    workflowEnv
+  );
+  assert.equal(badPushRes.status, 401);
+
+  const okPushRes = await worker.fetch(
+    new Request("https://civic-api.likulabs.com/v1/admin/sync/ingest", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-admin-sync-secret-12345",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        triggerSource: "github-actions-push",
+        feedsAttempted: 1,
+        feedsSucceeded: 1,
+        events: [
+          {
+            id: "legistar_sacramento_999999",
+            jurisdictionId: "sacramento",
+            bodyName: "City Council",
+            title: "Regular City Council Meeting",
+            startsAt: "2026-12-31 17:00",
+            location: "915 I Street, Sacramento, CA",
+            agendaUrl: "https://sacramento.legistar.com/Calendar.aspx",
+            packetUrl: null,
+            commentDeadline: null,
+            source: "legistar",
+            sourceEventId: "sacramento_999999",
+            rawJson: "{}",
+          },
+        ],
+        items: [],
+        votes: [],
+      }),
+    }),
+    workflowEnv
+  );
+  assert.equal(okPushRes.status, 200);
+  const pushData = await okPushRes.json();
+  assert.equal(pushData.ok, true);
+  assert.equal(pushData.events, 1);
+});
+
+test("CIVIC-API-11: Cloudflare sync adapters enforce Town/City Council gates, staff exclusion & non-destructive D1 upsert", async () => {
+  assert.equal(isFullCityCouncil("Town Council"), true);
+  assert.equal(isFullCityCouncil("City Council"), true);
+  assert.equal(isFullCityCouncil("Town Council Finance Committee"), false);
+  assert.equal(isFullCityCouncil("City Council Audit Committee"), false);
+
+  assert.equal(isStaffName("Town Clerk"), true);
+  assert.equal(isStaffName("Town Manager"), true);
+  assert.equal(isStaffName("City Staff"), true);
+  assert.equal(isStaffName("Stafford Smith"), false);
+
+  assert.equal(officialRecordUrl("https://paradiseca.portal.civicclerk.com/event/12/files"), "https://paradiseca.portal.civicclerk.com/event/12/files");
+  assert.equal(officialRecordUrl("https://evil.example.com/fake"), null);
+
+  const isolatedDb = createMockD1();
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes("paradiseca.api.civicclerk.com/v1/EventCategories")) {
+      return new Response(
+        JSON.stringify({ value: [{ id: 10, categoryDesc: "Town Council", isPublic: 1 }] }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("paradiseca.api.civicclerk.com/v1/Events/GetEventsList")) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 999001,
+              agendaId: 5001,
+              categoryName: "Town Council",
+              eventName: "Town Council Regular Meeting",
+              startDateTime: "2026-12-31T18:00:00Z",
+              publishedFiles: [],
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("paradiseca.api.civicclerk.com/v1/Meetings/5001")) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 7701,
+              agendaObjectItemName: "Adopt Annual Wildfire Mitigation Update",
+              agendaObjItemStatusName: "Action",
+              minutesItemVotes: [
+                { yesVotes: ["Steve Crowder", "Town Clerk"], noVotes: [], abstainVotes: [] },
+              ],
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not Found", { status: 500 });
+  };
+
+  const batchSummary = await syncFeedBatch(
+    isolatedDb,
+    [
+      { vendor: "civicclerk", jurisdictionId: "paradise", tenant: "paradiseca" },
+      { vendor: "primegov", jurisdictionId: "fremont", origin: "https://fremont.primegov.com" },
+    ],
+    "2026-12-30",
+    mockFetch
+  );
+
+  assert.equal(batchSummary.attempted, 2);
+  assert.equal(batchSummary.succeeded, 1);
+  assert.deepEqual(batchSummary.failedIds, ["fremont"]);
+  assert.equal(batchSummary.eventsUpserted, 1);
+  assert.equal(batchSummary.agendaItemsUpserted, 1);
+  assert.equal(batchSummary.votesUpserted, 1, "Town Clerk must be excluded while Councilmember vote is stored");
+
+  // Verify San Francisco & Oakland now have local RSO ordinances in D1
+  for (const citySlug of ["san-francisco", "oakland", "berkeley", "alameda", "sacramento", "concord", "antioch"]) {
+    const briefRes = await worker.fetch(
+      new Request(`https://civic-api.likulabs.com/v1/jurisdictions/${citySlug}/brief`),
+      createEnv()
+    );
+    assert.equal(briefRes.status, 200);
+    const briefData = await briefRes.json();
+    assert.ok(briefData.jurisdiction.rent_json, `Expected local rent_json for ${citySlug}`);
   }
 });

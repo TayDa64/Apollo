@@ -274,6 +274,22 @@ CREATE TABLE IF NOT EXISTS user_petitions (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS civic_sync_runs (
+  id TEXT PRIMARY KEY,
+  trigger_source TEXT NOT NULL DEFAULT 'cron',
+  scope TEXT NOT NULL DEFAULT 'meetings',
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'partial', 'failed')),
+  started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  finished_at TEXT,
+  feeds_attempted INTEGER NOT NULL DEFAULT 0,
+  feeds_succeeded INTEGER NOT NULL DEFAULT 0,
+  events_upserted INTEGER NOT NULL DEFAULT 0,
+  agenda_items_upserted INTEGER NOT NULL DEFAULT 0,
+  votes_upserted INTEGER NOT NULL DEFAULT 0,
+  sco_rows_upserted INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_jurisdictions_parent ON jurisdictions(parent_id);
 CREATE INDEX IF NOT EXISTS idx_jurisdictions_state ON jurisdictions(state_code);
 CREATE INDEX IF NOT EXISTS idx_entities_jur ON entities(jurisdiction_id);
@@ -293,3 +309,4 @@ CREATE INDEX IF NOT EXISTS idx_coverage_req_state ON coverage_requests(state_cod
 CREATE INDEX IF NOT EXISTS idx_user_bookmarks_user ON user_bookmarks(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_user_chat_history_user ON user_chat_history(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_user_petitions_user ON user_petitions(user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_civic_sync_runs_started ON civic_sync_runs(started_at DESC);
