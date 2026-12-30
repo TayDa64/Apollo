@@ -454,13 +454,15 @@ test("HUB-09: zero repeated cards in LikuLabs lineup, honest Security & Trust pa
   assert.equal(/<script(?:\s[^>]*)?>\s*[^<\s]/.test(securityHtml), false, "security.html must contain zero inline scripts");
   new vm.Script(securityJs, { filename: "web/hub/security.js" });
 
-  // 3. Honest trust posture: Stripe PCI-DSS Level 1, app privacy-by-design (strictly once each), honest non-HIPAA scope
-  assert.ok(securityHtml.includes("PCI-DSS Level 1"), "security.html must document Stripe PCI-DSS Level 1");
+  // 3. Honest trust posture: Stripe PCI-DSS Level 1, exact app data flows (strictly once each), zero false compliance claims
+  assert.ok(securityHtml.includes("PCI-DSS Level 1"), "security.html must note Stripe PCI-DSS Level 1");
+  assert.ok(securityHtml.includes("PBKDF2-SHA256"), "security.html must document exact PBKDF2-SHA256 password hashing");
+  assert.ok(securityHtml.includes("PKCE (S256)"), "security.html must document OAuth PKCE (S256)");
   assert.ok(securityHtml.includes("EXIF"), "security.html must document CivicBrief EXIF scrubbing");
-  assert.ok(securityHtml.includes("6-character room codes"), "security.html must document Showoff anonymous room codes");
-  assert.ok(securityHtml.includes("FERPA"), "security.html must document classroom/FERPA-friendly privacy");
+  assert.ok(securityHtml.includes("6-character room code"), "security.html must document Showoff room codes");
   assert.ok(securityHtml.includes("Protected Health Information (PHI)"), "security.html must clearly state non-PHI scope");
-  assert.equal(/we are hipaa certified|hipaa-certified platform/i.test(securityHtml), false, "security.html must never falsely claim HIPAA certification");
+  assert.equal(/we are hipaa certified|hipaa-certified platform|soc 2-aligned|hsts preload|signed sha-256 manifests/i.test(securityHtml), false, "security.html must not contain overstated compliance/crypto claims");
+  assert.equal(/preload/i.test(headersRaw), false, "web/hub/_headers must not declare HSTS preload before hstspreload.org submission");
 
   const trustAppMatches = Array.from(securityHtml.matchAll(/data-trust-app="([^"]+)"/g), (m) => m[1]);
   assert.deepEqual(trustAppMatches, ["apollo", "showoff", "civicbrief"], "security.html must list each suite app strictly once");

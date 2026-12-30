@@ -19,7 +19,7 @@ const APOLLO_OG_VIEWS = [
 const ROTATION_WINDOW_MS = 10 * 60 * 1000; // Rotate interface preview every 10 minutes
 
 export const APOLLO_SECURITY_HEADERS = Object.freeze({
-  "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
   "Content-Security-Policy":
     "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self' https://auth.likulabs.com https://checkout.stripe.com https://billing.stripe.com; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://radio-api.likulabs.com https://lh3.googleusercontent.com https://avatars.githubusercontent.com; font-src 'self' data:; media-src 'self' blob: https://radio-api.likulabs.com; connect-src 'self' https://api.likulabs.com https://auth.likulabs.com https://radio-api.likulabs.com https://cloudflareinsights.com blob: data:; upgrade-insecure-requests",
   "X-Content-Type-Options": "nosniff",

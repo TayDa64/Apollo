@@ -3,26 +3,26 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Security &amp; Privacy Trust — LikuLabs</title>
-  <meta name="description" content="How LikuLabs protects subscriber payments, classroom sessions, local audio studios, and civic uploads across Apollo, Showoff, and CivicBrief." />
+  <title>Security &amp; Privacy Architecture — LikuLabs</title>
+  <meta name="description" content="Accurate, code-grounded overview of payments, device permissions, local vs. cloud data flows, HTTP security headers, and compliance scope across LikuLabs." />
   <meta name="theme-color" content="#F3F6FB" />
   <link rel="canonical" href="https://www.likulabs.com/security.html" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="LikuLabs" />
   <meta property="og:url" content="https://www.likulabs.com/security.html" />
-  <meta property="og:title" content="Security &amp; Privacy Trust — LikuLabs" />
-  <meta property="og:description" content="Stripe PCI-DSS Level 1 payment isolation, local-first privacy across Apollo, Showoff, and CivicBrief, live HTTP security headers, and honest compliance scope." />
+  <meta property="og:title" content="Security &amp; Privacy Architecture — LikuLabs" />
+  <meta property="og:description" content="Stripe payment isolation, exact browser device permissions, local vs. optional cloud data flows, and honest compliance scope across Apollo, Showoff, and CivicBrief." />
   <meta property="og:image" content="https://www.likulabs.com/assets/og/likulabs-hub.png" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:site" content="@likulabs" />
-  <meta name="twitter:title" content="Security &amp; Privacy Trust — LikuLabs" />
-  <meta name="twitter:description" content="Stripe PCI-DSS Level 1 payment isolation, local-first privacy across Apollo, Showoff, and CivicBrief, and transparent security posture." />
+  <meta name="twitter:title" content="Security &amp; Privacy Architecture — LikuLabs" />
+  <meta name="twitter:description" content="Stripe payment isolation, exact browser permissions, local vs. optional cloud data flows, and honest compliance scope." />
   <meta name="twitter:image" content="https://www.likulabs.com/assets/og/likulabs-hub.png" />
   <link rel="icon" type="image/svg+xml" href="assets/likulabs-mark.svg" />
-  <link rel="stylesheet" href="styles.css?v=20261230a" />
+  <link rel="stylesheet" href="styles.css?v=20261230b" />
 </head>
 <body>
   <a class="skip-link" href="#main-stage">Skip to security overview</a>
@@ -88,7 +88,7 @@
             </span>
             <span class="brand-text">
               <span class="brand-title">LikuLabs</span>
-              <span class="brand-subtitle" id="top-context-label">Security &amp; Privacy Trust</span>
+              <span class="brand-subtitle" id="top-context-label">Security &amp; Privacy</span>
             </span>
             <svg id="brand-chevron" class="brand-chevron" width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <path d="M5.5 7.75L10 12.25L14.5 7.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
@@ -218,14 +218,14 @@
           <div class="hero-header">
             <div class="hero-copy">
               <div class="hero-meta-row">
-                <span class="app-pill">&#9670; Trust &amp; Architecture</span>
+                <span class="app-pill">&#9670; Verified Architecture</span>
                 <span class="hero-domain">www.likulabs.com/security</span>
               </div>
-              <h1 id="security-heading" class="hero-title">Security &amp; Privacy by Design.</h1>
+              <h1 id="security-heading" class="hero-title">Security &amp; Privacy Architecture.</h1>
               <p class="hero-body">
-                Every LikuLabs application is engineered to keep sensitive media on your own device, isolate payments
-                strictly on Stripe, enforce hardened HTTP security headers at the Cloudflare edge, and tell you plainly
-                what each app is &mdash; and is not &mdash; built to store.
+                A plain, accurate record of what is implemented across LikuLabs today: how payments are isolated on
+                Stripe, which browser device permissions each app blocks or requests, what stays on your device versus
+                what optional cloud features transmit, and what compliance scope does &mdash; and does not &mdash; apply.
               </p>
             </div>
             <div class="hero-actions">
@@ -234,51 +234,56 @@
             </div>
           </div>
 
-          <!-- Section 1: Core Security Controls -->
+          <!-- Section 1: Implemented Platform Controls -->
           <div class="trust-section">
             <div class="section-bar">
-              <h2 class="section-kicker">01 &middot; Payments, Transport &amp; Account Isolation</h2>
-              <span class="section-caption">Serverless Cloudflare edge &middot; zero third-party ad trackers</span>
+              <h2 class="section-kicker">01 &middot; Payments, Transport &amp; Account Controls</h2>
+              <span class="section-caption">Implemented on Cloudflare Pages/Workers &middot; zero ad networks</span>
             </div>
 
             <div class="trust-grid">
               <article class="stage-card trust-card">
-                <span class="app-pill">PCI-DSS Level 1</span>
+                <span class="app-pill">Stripe Billing</span>
                 <h3 class="trust-card-title">Payments Isolated on Stripe</h3>
                 <p class="trust-card-copy">
-                  All checkout sessions, invoicing, tax calculation, and subscription management run 100% on
-                  <strong>Stripe</strong>. LikuLabs servers never receive, transmit, or store raw credit card numbers.
+                  Checkout, tax calculation, invoicing, and subscription management run on <strong>Stripe</strong>
+                  (a PCI-DSS Level 1 payment processor), with <code>HMAC-SHA256</code> webhook verification. LikuLabs
+                  servers never receive, process, or store credit card numbers.
                 </p>
               </article>
 
               <article class="stage-card trust-card">
-                <span class="app-pill">Cloudflare Edge &amp; WAF</span>
-                <h3 class="trust-card-title">Strict Transport &amp; CSP Hardening</h3>
+                <span class="app-pill">Cloudflare Edge</span>
+                <h3 class="trust-card-title">HTTPS &amp; Browser Security Headers</h3>
                 <p class="trust-card-copy">
-                  Every production origin enforces HTTPS over TLS 1.3 with HSTS preload, tailored Content Security
-                  Policy (CSP), <code>nosniff</code>, strict <code>Referrer-Policy</code>, app-scoped
-                  <code>Permissions-Policy</code>, and Cloudflare DDoS/WAF mitigation.
+                  All four sites are served over Cloudflare HTTPS with DDoS protection, HSTS
+                  (<code>max-age=31536000; includeSubDomains</code>), per-app Content Security Policy (CSP),
+                  <code>X-Content-Type-Options: nosniff</code>, <code>Referrer-Policy</code>, and locked-down
+                  <code>Permissions-Policy</code> headers. Zero ad trackers; Cloudflare cookieless Web Analytics is
+                  used for basic site metrics.
                 </p>
               </article>
 
               <article class="stage-card trust-card">
-                <span class="app-pill">Unified Identity</span>
-                <h3 class="trust-card-title">Hardened SSO &amp; Signed Releases</h3>
+                <span class="app-pill">Unified Account</span>
+                <h3 class="trust-card-title">Session Cookies &amp; Release Checksums</h3>
                 <p class="trust-card-copy">
-                  Shared <code>.likulabs.com</code> sessions use <code>HttpOnly</code>, <code>Secure</code>,
-                  <code>SameSite=Lax</code> cookies, salted password hashing, and PKCE OAuth. Desktop installers and
-                  model packs are verified against signed SHA-256 manifests at
+                  Shared <code>.likulabs.com</code> session cookies use <code>HttpOnly</code>, <code>Secure</code>,
+                  and <code>SameSite=Lax</code>. Email passwords are hashed with salted <strong>PBKDF2-SHA256</strong>
+                  (100,000 iterations), and Google/GitHub sign-in uses <strong>PKCE (S256)</strong>. The Apollo
+                  Windows installer is Authenticode-signed, and the in-app updater verifies exact byte size and
+                  <strong>SHA-256 checksums</strong> published over HTTPS at
                   <code>api.likulabs.com/v1/manifest</code>.
                 </p>
               </article>
             </div>
           </div>
 
-          <!-- Section 2: Privacy-by-Design Across the 3 Unique Suite Apps -->
+          <!-- Section 2: Local vs. Cloud Data Flows Across the 3 Unique Suite Apps -->
           <div class="trust-section">
             <div class="section-bar">
-              <h2 class="section-kicker">02 &middot; Privacy-by-Design Across the LikuLabs Suite</h2>
-              <span class="section-caption">SOC 2-aligned least-privilege architecture &middot; classroom/FERPA-friendly</span>
+              <h2 class="section-kicker">02 &middot; Local vs. Cloud Data Flows Across the Suite</h2>
+              <span class="section-caption">What stays on your device and what optional cloud features transmit</span>
             </div>
 
             <div class="trust-suite-list">
@@ -288,10 +293,12 @@
                   <a class="trust-app-domain" href="https://apollo.likulabs.com">apollo.likulabs.com</a>
                 </div>
                 <p class="trust-card-copy">
-                  <strong>Local-first audio &amp; on-device neural inference.</strong> Your DAW projects, MIDI
-                  arrangements, recorded audio stems, 16-Pad chops, and local Gemma 4 / ACE-Step models run directly on
-                  your Windows hardware with zero cloud lock-in and zero model training on user audio. Paid licenses
-                  validate via a non-PII one-way hashed machine ID with a 30-day offline grace window.
+                  <strong>Local-first Windows DAW:</strong> Projects, MIDI arrangements, audio recordings, 16-Pad
+                  chops, and local Gemma 4 / ACE-Step models run on your PC; paid seats validate using a non-PII
+                  SHA-256 machine hash with a signed 30-day offline grace cache. If you configure optional BYOK/ACP
+                  providers, prompts go directly to your chosen provider. <strong>Apollo Radio &amp; Charts</strong>
+                  (optional web feature) stores creator-submitted tracks, stems, and MIDI kits in Cloudflare R2 and D1
+                  for public playback and voting.
                 </p>
               </article>
 
@@ -301,11 +308,14 @@
                   <a class="trust-app-domain" href="https://showoff.likulabs.com">showoff.likulabs.com</a>
                 </div>
                 <p class="trust-card-copy">
-                  <strong>100% local in-browser camera &amp; classroom privacy.</strong> Webcam feeds and 21-landmark
-                  hand-gesture recognition execute entirely inside the presenter&rsquo;s browser &mdash; raw video
-                  frames never leave the presenter&rsquo;s device. Students and attendees join live rooms via anonymous
-                  6-character room codes with zero required student accounts and zero ad tracking, supporting
-                  classroom and FERPA-conscious instruction.
+                  <strong>Local camera &amp; optional live rooms:</strong> When a presenter enables the webcam
+                  (video only, audio disabled) or hand gestures, camera frames and MediaPipe 21-landmark hand
+                  tracking run entirely inside the presenter&rsquo;s browser &mdash; raw video frames are not uploaded
+                  to LikuLabs servers (MediaPipe WASM/model files are fetched from jsDelivr/Google Cloud Storage).
+                  Attendees can join live rooms by 6-character room code without creating an account. When optional
+                  Cloud Decks, Live Rooms, or AI Outline/Subject AI are used, deck content, poll/Q&amp;A text, and AI
+                  prompts are processed via <code>showoff-api.likulabs.com</code> (Cloudflare D1/Durable Objects and
+                  Google Gemini API).
                 </p>
               </article>
 
@@ -315,21 +325,23 @@
                   <a class="trust-app-domain" href="https://civicbrief.likulabs.com">civicbrief.likulabs.com</a>
                 </div>
                 <p class="trust-card-copy">
-                  <strong>EXIF-scrubbed civic uploads &amp; strict data separation.</strong> Photos attached to civic
-                  incident notes automatically undergo client-side EXIF metadata scrubbing (removing GPS coordinates
-                  and camera headers) before upload. Public municipal records (council agendas, budgets, and local
-                  rent-protection schedules) remain strictly separated from private user notes, and multi-benefit
-                  screening runs anonymously in your browser.
+                  <strong>EXIF-scrubbed photo uploads &amp; browser-local screening:</strong> CivicBrief does not
+                  request live browser camera, microphone, or GPS access. Photos selected via the file picker for
+                  incident notes are re-encoded on an HTML5 canvas (removing EXIF/GPS/TIFF headers) with a SHA-256
+                  digest before saving. Multi-benefit screening runs purely in your browser. Public municipal records
+                  are stored separately from user-scoped notes/bookmarks/drafts in Cloudflare D1; interactive maps
+                  use Google Maps JS API / OSM tiles, and optional Civic AI Advisor questions are answered via
+                  <code>civic-api.likulabs.com</code> (backed by D1 citations and Google Gemini API).
                 </p>
               </article>
             </div>
           </div>
 
-          <!-- Section 3: Live HTTP Security Header Posture -->
+          <!-- Section 3: Exact Enforced Browser Device Permissions & Headers -->
           <div class="trust-section">
             <div class="section-bar">
-              <h2 class="section-kicker">03 &middot; Live HTTP Security Headers Across All 4 Origins</h2>
-              <span class="section-caption">Enforced on every production deployment</span>
+              <h2 class="section-kicker">03 &middot; Enforced Device Permissions &amp; HTTP Security Headers</h2>
+              <span class="section-caption">Only Showoff requests camera/screen capture &mdash; blocked everywhere else</span>
             </div>
 
             <div class="trust-table-wrap">
@@ -337,35 +349,35 @@
                 <thead>
                   <tr>
                     <th scope="col">Origin</th>
-                    <th scope="col">Transport &amp; Framing</th>
-                    <th scope="col">Permissions-Policy Scope</th>
-                    <th scope="col">Content-Security-Policy Posture</th>
+                    <th scope="col">Allowed Browser Hardware</th>
+                    <th scope="col">Blocked by Permissions-Policy</th>
+                    <th scope="col">Transport, Framing &amp; CSP</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
                     <td><code>www.likulabs.com</code></td>
-                    <td><code>HSTS preload</code> &middot; <code>X-Frame-Options: DENY</code></td>
-                    <td><code>camera=(), microphone=(), geolocation=()</code></td>
-                    <td>Strict <code>script-src 'self'</code> (zero inline scripts), LikuLabs API/Auth connect only</td>
+                    <td><strong>None</strong></td>
+                    <td>Camera, microphone, geolocation, payment, USB</td>
+                    <td>HSTS (1 yr) &middot; <code>X-Frame-Options: DENY</code> &middot; <code>script-src 'self'</code> (+ Cloudflare Web Analytics)</td>
                   </tr>
                   <tr>
                     <td><code>apollo.likulabs.com</code></td>
-                    <td><code>HSTS preload</code> &middot; <code>X-Frame-Options: DENY</code></td>
-                    <td><code>camera=(), microphone=(), geolocation=()</code></td>
-                    <td>Scoped to LikuLabs API/Auth/Radio streams &amp; Stripe Checkout navigation</td>
+                    <td><strong>None</strong></td>
+                    <td>Camera, microphone, geolocation, USB</td>
+                    <td>HSTS (1 yr) &middot; <code>X-Frame-Options: DENY</code> &middot; CSP scoped to LikuLabs API/Auth/Radio &amp; Stripe</td>
                   </tr>
                   <tr>
                     <td><code>showoff.likulabs.com</code></td>
-                    <td><code>HSTS preload</code> &middot; <code>SAMEORIGIN</code> / LikuLabs frames</td>
-                    <td><code>camera=(self), display-capture=(self), microphone=()</code></td>
-                    <td>Local WASM gesture engine + <code>showoff-api.likulabs.com</code> WebSockets</td>
+                    <td><strong>Camera &amp; screen capture</strong> (self-only, only when started by presenter)</td>
+                    <td>Microphone, geolocation, USB</td>
+                    <td>HSTS (1 yr) &middot; <code>SAMEORIGIN</code> / LikuLabs frames &middot; CSP for local MediaPipe WASM &amp; Showoff WebSockets</td>
                   </tr>
                   <tr>
                     <td><code>civicbrief.likulabs.com</code></td>
-                    <td><code>HSTS preload</code> &middot; <code>X-Frame-Options: DENY</code></td>
-                    <td><code>geolocation=(self), camera=(self), microphone=()</code></td>
-                    <td>Scoped to <code>civic-api.likulabs.com</code>, Google Maps JS API, and vector/OSM tiles</td>
+                    <td><strong>None</strong> (uses standard file picker for photo uploads)</td>
+                    <td>Camera, microphone, geolocation, payment, USB</td>
+                    <td>HSTS (1 yr) &middot; <code>X-Frame-Options: DENY</code> &middot; CSP scoped to <code>civic-api</code>, Google Maps JS API &amp; map tiles</td>
                   </tr>
                 </tbody>
               </table>
@@ -374,18 +386,19 @@
 
           <!-- Section 4: Honest Compliance Scope -->
           <div class="trust-section">
-            <div class="trust-scope-callout" role="note" aria-label="Compliance Scope and Transparency">
-              <h2 class="trust-scope-title">Honest Scope &amp; Compliance Transparency</h2>
+            <div class="trust-scope-callout" role="note" aria-label="Compliance Scope and Limitations">
+              <h2 class="trust-scope-title">Honest Scope &amp; Compliance Limitations</h2>
               <p class="trust-scope-copy">
-                LikuLabs believes subscriber trust starts with plain honesty. While our payment flow runs on Stripe
-                (PCI-DSS Level 1), our cloud services follow SOC 2-aligned least-privilege practices on Cloudflare, and
-                Showoff minimizes student data for classroom/FERPA-friendly use, <strong>LikuLabs applications are
-                creative, educational, and public-civic tools &mdash; not clinical or medical systems</strong>.
+                LikuLabs is an independent software studio building creative, educational, and public-civic tools
+                &mdash; <strong>not clinical, healthcare, or regulated enterprise-compliance software</strong>. While
+                checkout runs on Stripe (a PCI-DSS Level 1 processor) and Showoff allows attendees to join by room
+                code without creating student accounts, LikuLabs does <strong>not</strong> hold SOC 2, HIPAA, or
+                formal institutional FERPA certifications, and does not execute HIPAA Business Associate Agreements
+                (BAAs) or custom institutional Data Processing Agreements (DPAs).
               </p>
               <p class="trust-scope-copy">
-                We do <strong>not</strong> hold or claim HIPAA certification and do not execute HIPAA Business
-                Associate Agreements (BAAs). Please do not enter Protected Health Information (PHI), medical records,
-                or Social Security Numbers into Apollo, Showoff, or CivicBrief.
+                Please do not enter Protected Health Information (PHI), medical records, or Social Security Numbers
+                into Apollo, Showoff, or CivicBrief.
               </p>
               <div class="trust-inline-links">
                 <a class="btn btn-secondary btn-sm" href="https://apollo.likulabs.com/privacy.html">Privacy Policy</a>
@@ -415,7 +428,7 @@
     </main>
   </div>
 
-  <script src="auth.js?v=20261230a" defer></script>
-  <script src="security.js?v=20261230a" defer></script>
+  <script src="auth.js?v=20261230b" defer></script>
+  <script src="security.js?v=20261230b" defer></script>
 </body>
 </html>
