@@ -84,6 +84,25 @@ DAW_TOOL_SPECS: Dict[str, DawToolSpec] = {
     "quantize_track_notes": DawToolSpec(
         "quantize_track_notes", "midi", "daw_midi_edit", "Quantize track MIDI notes to a beat grid"
     ),
+    # Grand Hybrid Instrument Configurator (.apollo_inst)
+    "create_hybrid_instrument": DawToolSpec(
+        "create_hybrid_instrument",
+        "instrument",
+        "daw_mixer_control",
+        "Create a custom multi-layer .apollo_inst hybrid instrument with articulation & body resonator and optionally assign it to a track",
+    ),
+    "tweak_hybrid_instrument": DawToolSpec(
+        "tweak_hybrid_instrument",
+        "instrument",
+        "daw_mixer_control",
+        "Tweak articulation (legato/vibrato/release noise/round-robin), body resonator, or layers on a track's hybrid instrument",
+    ),
+    "assign_hybrid_instrument": DawToolSpec(
+        "assign_hybrid_instrument",
+        "instrument",
+        "daw_mixer_control",
+        "Assign a built-in hybrid:* or user_inst:* .apollo_inst instrument to a MIDI track",
+    ),
     # Slice 3.5 Isolated Offline Wasm Linux Sandbox
     "sandbox_exec": DawToolSpec(
         "sandbox_exec",
@@ -315,6 +334,14 @@ def _default_summary(tool_name: str, params: Dict[str, Any]) -> str:
         grid_str = grid_labels.get(gb, f"{gb:g} beats")
         strength_pct = int(round(float(params["strength"]) * 100))
         return f"Quantize {params['track']} to {grid_str} ({strength_pct}%)"
+    if tool_name == "create_hybrid_instrument":
+        name = str(params.get("display_name") or "Custom Hybrid Instrument")
+        trk = params.get("track")
+        return f"Create hybrid instrument '{name}' on {trk}" if trk is not None else f"Create hybrid instrument '{name}'"
+    if tool_name == "tweak_hybrid_instrument":
+        return f"Tweak hybrid instrument on {params['track']}"
+    if tool_name == "assign_hybrid_instrument":
+        return f"Assign {params['patch_id']} to {params['track']}"
     if tool_name == "sandbox_exec":
         return f"Run offline sandbox script: {params['title']}"
     if tool_name == "author_score_plan":
@@ -480,6 +507,53 @@ def _validate_single_action_params(
         if grid_beats is None or strength is None:
             return None
         return ({"track": track, "grid_beats": grid_beats, "strength": strength}, str(track))
+
+    if tool_name == "create_hybrid_instrument":
+        from multimodal_gen.synthesizers.apollo_instrument import build_patch_from_agent_params
+
+        patch = build_patch_from_agent_params(raw_params)
+        cleaned: Dict[str, Any] = patch.model_dump(exclude_none=True)
+        if "base_template" in raw_params and isinstance(raw_params["base_template"], str):
+            cleaned["base_template"] = _clean_str(raw_params["base_template"], max_len=64)
+        track = _normalize_track(raw_params.get("track"))
+        if track is not None:
+            cleaned["track"] = track
+        if "save_to_disk" in raw_params and isinstance(raw_params["save_to_disk"], bool):
+            cleaned["save_to_disk"] = raw_params["save_to_disk"]
+        return (cleaned, str(track) if track is not None else patch.id)
+
+    if tool_name == "tweak_hybrid_instrument":
+        track = _normalize_track(raw_params.get("track"))
+        if track is None:
+            return None
+        from multimodal_gen.synthesizers.apollo_instrument import (
+            find_factory_hybrid_patch,
+            tweak_patch_with_agent_params,
+        )
+
+        base = find_factory_hybrid_patch("hybrid:concert_grand_piano")
+        if base is None:
+            return None
+        tweaked = tweak_patch_with_agent_params(base, raw_params)
+        cleaned_tweak: Dict[str, Any] = {"track": track}
+        if isinstance(raw_params.get("articulation"), dict):
+            cleaned_tweak["articulation"] = tweaked.articulation.model_dump(exclude_none=True)
+        if isinstance(raw_params.get("body_resonator"), dict):
+            cleaned_tweak["body_resonator"] = tweaked.body_resonator.model_dump(exclude_none=True)
+        if isinstance(raw_params.get("master_gain_db"), (int, float)):
+            cleaned_tweak["master_gain_db"] = tweaked.master_gain_db
+        if isinstance(raw_params.get("layer_tweaks"), list):
+            cleaned_tweak["layer_tweaks"] = raw_params["layer_tweaks"][:4]
+        return (cleaned_tweak, str(track))
+
+    if tool_name == "assign_hybrid_instrument":
+        track = _normalize_track(raw_params.get("track"))
+        patch_id = _clean_str(raw_params.get("patch_id"), max_len=72)
+        if track is None or not patch_id:
+            return None
+        if not (patch_id.lower().startswith("hybrid:") or patch_id.lower().startswith("user_inst:")):
+            return None
+        return ({"track": track, "patch_id": patch_id}, str(track))
 
     if tool_name == "sandbox_exec":
         raw_script = raw_params.get("script")
@@ -1087,6 +1161,11 @@ def build_daw_tools_prompt_instructions(
         tool_lines.append(
             "- Mixer: set_track_volume{track, volume_db|delta_db|volume}, set_track_pan{track, pan:-1..1}, "
             "set_track_stereo_width{track, width:0..2}, set_track_mute{track, muted:bool}, set_track_solo{track, solo:bool}"
+        )
+        tool_lines.append(
+            "- Hybrid Instruments (.apollo_inst): create_hybrid_instrument{display_name, base_template?, track?, layers?, articulation?, body_resonator?}, "
+            "tweak_hybrid_instrument{track, articulation?, body_resonator?, layer_tweaks?, master_gain_db?}, "
+            "assign_hybrid_instrument{track, patch_id:'hybrid:*|user_inst:*'}"
         )
     if _cat_active("daw_fx_control"):
         tool_lines.append(

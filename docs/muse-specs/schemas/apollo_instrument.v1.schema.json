@@ -1,0 +1,195 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "muse://schemas/apollo-instrument.v1.json",
+  "title": "Apollo Hybrid Instrument Patch v1 (.apollo_inst)",
+  "description": "Additive versioned contract for custom multi-layer timbre-accurate instruments combining Apollo's 5 DSP engines, bundled FluidR3_GM SF2 layers, articulation/expression controls, and a 3-band acoustic body resonator.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "display_name",
+    "family",
+    "canonical_role",
+    "layers",
+    "articulation",
+    "body_resonator"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "apollo_instrument_v1",
+      "enum": ["apollo_instrument_v1"]
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^(hybrid|user_inst):[a-z0-9_]{1,64}$"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "family": {
+      "type": "string",
+      "enum": ["Keys", "Strings", "Guitar", "Bass", "Brass", "Lead", "Pad", "Drums", "World", "FX"]
+    },
+    "canonical_role": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 64,
+      "default": "LikuLabs"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 240,
+      "default": ""
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 24,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 32
+      },
+      "default": []
+    },
+    "fallback_gm_program": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 127,
+      "default": 0
+    },
+    "master_gain_db": {
+      "type": "number",
+      "minimum": -24.0,
+      "maximum": 12.0,
+      "default": 0.0
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "$ref": "#/definitions/HybridLayerV1"
+      }
+    },
+    "articulation": {
+      "$ref": "#/definitions/ArticulationSpecV1"
+    },
+    "body_resonator": {
+      "$ref": "#/definitions/BodyResonatorSpecV1"
+    }
+  },
+  "definitions": {
+    "SynthMacrosV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tone": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "resonance": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "drive": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "attack": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "release": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "glide": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "breath": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "space": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "HybridLayerV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "source_kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "enabled": { "type": "boolean", "default": true },
+        "solo": { "type": "boolean", "default": false },
+        "source_kind": { "type": "string", "enum": ["apollo_synth", "sf2_gm"] },
+        "preset_id": { "type": "string", "maxLength": 64, "default": "studio:rhodes_mk1" },
+        "sf2_bank": { "type": "integer", "minimum": 0, "maximum": 128, "default": 0 },
+        "sf2_program": { "type": "integer", "minimum": 0, "maximum": 127, "default": 0 },
+        "level_db": { "type": "number", "minimum": -36.0, "maximum": 12.0, "default": 0.0 },
+        "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0, "default": 0.0 },
+        "transpose_semi": { "type": "integer", "minimum": -36, "maximum": 36, "default": 0 },
+        "detune_cents": { "type": "number", "minimum": -100.0, "maximum": 100.0, "default": 0.0 },
+        "low_note": { "type": "integer", "minimum": 0, "maximum": 127, "default": 0 },
+        "high_note": { "type": "integer", "minimum": 0, "maximum": 127, "default": 127 },
+        "low_vel": { "type": "integer", "minimum": 1, "maximum": 127, "default": 1 },
+        "high_vel": { "type": "integer", "minimum": 1, "maximum": 127, "default": 127 },
+        "vel_crossfade": { "type": "integer", "minimum": 0, "maximum": 64, "default": 12 },
+        "filter_cutoff_hz": { "type": "number", "minimum": 80.0, "maximum": 20000.0, "default": 18000.0 },
+        "filter_resonance": { "type": "number", "minimum": 0.0, "maximum": 0.95, "default": 0.1 },
+        "macros": { "$ref": "#/definitions/SynthMacrosV1" },
+        "deep_params": {
+          "type": "object",
+          "additionalProperties": { "type": "number" }
+        }
+      }
+    },
+    "ArticulationSpecV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "legato_mode": {
+          "type": "string",
+          "enum": ["poly", "mono", "legato"],
+          "default": "poly"
+        },
+        "portamento_ms": { "type": "number", "minimum": 0.0, "maximum": 1000.0, "default": 0.0 },
+        "retrigger_on_legato": { "type": "boolean", "default": false },
+        "vibrato_rate_hz": { "type": "number", "minimum": 0.2, "maximum": 12.0, "default": 5.2 },
+        "vibrato_depth_cents": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 0.0 },
+        "vibrato_delay_ms": { "type": "number", "minimum": 0.0, "maximum": 2000.0, "default": 260.0 },
+        "vibrato_mod_wheel_depth_cents": { "type": "number", "minimum": 0.0, "maximum": 120.0, "default": 28.0 },
+        "release_noise_type": {
+          "type": "string",
+          "enum": ["off", "piano_damper", "fret_lift", "key_click", "woodwind_pad", "bow_air"],
+          "default": "off"
+        },
+        "release_noise_level": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "release_noise_tone": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5 },
+        "round_robin_depth": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.35 },
+        "round_robin_pitch_cents": { "type": "number", "minimum": 0.0, "maximum": 15.0, "default": 3.5 },
+        "round_robin_brightness_pct": { "type": "number", "minimum": 0.0, "maximum": 25.0, "default": 8.0 },
+        "round_robin_level_db": { "type": "number", "minimum": 0.0, "maximum": 2.5, "default": 0.6 }
+      }
+    },
+    "BodyResonatorSpecV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": [
+            "off",
+            "concert_soundboard",
+            "wooden_guitar",
+            "wooden_bass",
+            "brass_bell",
+            "tine_cabinet",
+            "chamber_hall",
+            "krar_bowl",
+            "custom"
+          ],
+          "default": "off"
+        },
+        "mix": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+        "band1_hz": { "type": "number", "minimum": 60.0, "maximum": 1200.0, "default": 180.0 },
+        "band1_q": { "type": "number", "minimum": 0.5, "maximum": 12.0, "default": 2.2 },
+        "band1_db": { "type": "number", "minimum": -12.0, "maximum": 12.0, "default": 0.0 },
+        "band2_hz": { "type": "number", "minimum": 200.0, "maximum": 4000.0, "default": 680.0 },
+        "band2_q": { "type": "number", "minimum": 0.5, "maximum": 12.0, "default": 2.6 },
+        "band2_db": { "type": "number", "minimum": -12.0, "maximum": 12.0, "default": 0.0 },
+        "band3_hz": { "type": "number", "minimum": 800.0, "maximum": 10000.0, "default": 2400.0 },
+        "band3_q": { "type": "number", "minimum": 0.5, "maximum": 12.0, "default": 2.0 },
+        "band3_db": { "type": "number", "minimum": -12.0, "maximum": 12.0, "default": 0.0 }
+      }
+    }
+  }
+}

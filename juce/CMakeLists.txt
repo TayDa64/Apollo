@@ -128,6 +128,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -216,6 +218,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackDeviceStrip.cpp
@@ -595,6 +599,8 @@ target_sources(ApolloMpcSlice2BTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -704,6 +710,8 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -744,6 +752,8 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Project/ProjectState.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/Application/AppState.cpp
@@ -812,6 +822,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -897,6 +909,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackDeviceStrip.cpp
@@ -978,6 +992,8 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -1018,6 +1034,8 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     Source/Project/ProjectState.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackList/TrackHeaderComponent.cpp
@@ -1090,6 +1108,8 @@ target_sources(ApolloStemChop16PadsTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -1173,6 +1193,8 @@ target_sources(ApolloStemChop16PadsTests PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackDeviceStrip.cpp
@@ -1259,6 +1281,8 @@ target_sources(ApolloPerTrackKitsRecTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -1342,6 +1366,8 @@ target_sources(ApolloPerTrackKitsRecTests PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackDeviceStrip.cpp
@@ -1428,6 +1454,8 @@ target_sources(ApolloPianoRollUxTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -1511,6 +1539,8 @@ target_sources(ApolloPianoRollUxTests PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackDeviceStrip.cpp
@@ -1596,6 +1626,8 @@ target_sources(ApolloMidiClipRegionsTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -1679,6 +1711,8 @@ target_sources(ApolloMidiClipRegionsTests PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
     Source/UI/AudioStemInspector.cpp
     Source/UI/AudioStemInspector.h
     Source/UI/TrackDeviceStrip.cpp
@@ -1757,6 +1791,8 @@ target_sources(ApolloStudioMixerTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
     Source/Audio/HostedPluginInstrument.cpp
     Source/Audio/HostedPluginInstrument.h
     Source/Audio/PluginHostManager.cpp
@@ -1850,7 +1886,114 @@ if(WIN32)
 endif()
 
 # ==============================================================================
-# CTest Registration (All 12 Standalone Apollo*Tests Console Executables)
+# Grand Hybrid Instrument Configurator Tests (ApolloHybridInstrumentTests)
+# ==============================================================================
+juce_add_console_app(ApolloHybridInstrumentTests
+    PRODUCT_NAME "ApolloHybridInstrumentTests"
+)
+
+target_sources(ApolloHybridInstrumentTests PRIVATE
+    Source/Tests/ApolloHybridInstrumentTests.cpp
+    Source/Application/AppState.cpp
+    Source/Application/AppState.h
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+    Source/Project/AgentThreadState.cpp
+    Source/Project/AgentThreadState.h
+    Source/Project/DawToolExecutor.cpp
+    Source/Project/DawToolExecutor.h
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HybridInstrument.cpp
+    Source/Audio/HybridInstrument.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+    Source/UI/Mixer/MixerFaderLaw.h
+    Source/UI/GrandInstrumentDesignerComponent.cpp
+    Source/UI/GrandInstrumentDesignerComponent.h
+)
+
+target_include_directories(ApolloHybridInstrumentTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloHybridInstrumentTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_graphics
+    juce::juce_gui_basics
+    juce::juce_gui_extra
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloHybridInstrumentTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloHybridInstrumentTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
+    if(MSVC)
+        target_compile_options(ApolloHybridInstrumentTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloHybridInstrumentTests PRIVATE winmm ole32)
+endif()
+
+# ==============================================================================
+# CTest Registration (All 13 Standalone Apollo*Tests Console Executables)
 # ==============================================================================
 enable_testing()
 
@@ -1931,6 +2074,10 @@ add_test(NAME ApolloMidiClipRegionsTests
 )
 add_test(NAME ApolloStudioMixerTests
     COMMAND $<TARGET_FILE:ApolloStudioMixerTests>
+    WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
+)
+add_test(NAME ApolloHybridInstrumentTests
+    COMMAND $<TARGET_FILE:ApolloHybridInstrumentTests>
     WORKING_DIRECTORY "${APOLLO_TEST_WORKING_DIR}"
 )
 

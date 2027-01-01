@@ -44,6 +44,8 @@ namespace Project
         bool mixerChanged = false;
         bool midiChanged = false;
         bool fxChanged = false;
+        bool instrumentChanged = false;
+        juce::String lastHybridPatchId;
         bool masteringPresetChanged = false;
         juce::String masteringPreset;
 

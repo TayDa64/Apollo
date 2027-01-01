@@ -585,6 +585,97 @@ const CatalogItem* InstrumentCatalog::findBuiltInStudioPresetById(const juce::St
     return nullptr;
 }
 
+std::vector<CatalogItem> InstrumentCatalog::getBuiltInHybridPresets()
+{
+    std::vector<CatalogItem> out;
+    const auto bank = HybridInstrumentPatch::getBuiltInFactoryPatches();
+    out.reserve(bank.size());
+    for (const auto& patch : bank)
+    {
+        CatalogItem item;
+        item.id = patch.id;
+        item.displayName = patch.displayName;
+        item.family = patch.family;
+        item.canonicalRole = patch.canonicalRole;
+        item.packName = "Apollo Hybrid Studio";
+        item.sourceType = "apollo_inst";
+        item.path = "";
+        item.pinnedRole = "";
+        item.favorite = false;
+        item.userEdited = false;
+        item.tags = patch.tags;
+        item.tags.addIfNotAlreadyThere("apollo_inst");
+        item.tags.addIfNotAlreadyThere("hybrid");
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+const CatalogItem* InstrumentCatalog::findBuiltInHybridPresetById(const juce::String& id)
+{
+    if (id.isEmpty())
+        return nullptr;
+
+    static const std::vector<CatalogItem> kHybridPresets = getBuiltInHybridPresets();
+    for (const auto& preset : kHybridPresets)
+    {
+        if (preset.id.equalsIgnoreCase(id))
+            return &preset;
+    }
+    return nullptr;
+}
+
+bool InstrumentCatalog::registerUserHybridPatch(const HybridInstrumentPatch& patch, const juce::File& patchFile)
+{
+    CatalogItem item;
+    item.id = patch.id;
+    item.displayName = patch.displayName;
+    item.family = patch.family;
+    item.canonicalRole = patch.canonicalRole;
+    item.packName = patch.id.startsWithIgnoreCase("user_inst:") ? "Apollo User Instruments" : "Apollo Hybrid Studio";
+    item.sourceType = "apollo_inst";
+    item.path = patchFile.getFullPathName();
+    item.pinnedRole = "";
+    item.favorite = false;
+    item.userEdited = patch.id.startsWithIgnoreCase("user_inst:");
+    item.tags = patch.tags;
+    item.tags.addIfNotAlreadyThere("apollo_inst");
+    item.tags.addIfNotAlreadyThere("hybrid");
+
+    auto it = itemIndexById.find(item.id);
+    if (it != itemIndexById.end() && it->second < items.size())
+    {
+        item.favorite = items[it->second].favorite;
+        item.pinnedRole = items[it->second].pinnedRole;
+        items[it->second] = std::move(item);
+    }
+    else
+    {
+        itemIndexById[item.id] = items.size();
+        items.push_back(std::move(item));
+    }
+    applyAllUserOverrides();
+    return true;
+}
+
+int InstrumentCatalog::refreshUserHybridInstruments(const juce::File& userDir)
+{
+    if (!userDir.isDirectory())
+        return 0;
+
+    int indexed = 0;
+    const auto files = userDir.findChildFiles(juce::File::findFiles, false, "*.apollo_inst");
+    for (const auto& f : files)
+    {
+        if (auto patch = HybridInstrumentPatch::loadFromFile(f))
+        {
+            if (registerUserHybridPatch(*patch, f))
+                ++indexed;
+        }
+    }
+    return indexed;
+}
+
 juce::StringArray InstrumentCatalog::getCanonicalFamilies()
 {
     return { "Drums", "Bass", "Keys", "Lead", "Pad", "Strings", "Brass", "Guitar", "FX", "Unknown" };
@@ -1679,10 +1770,13 @@ std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
     const bool filterAll = famTrim.isEmpty() || famTrim.equalsIgnoreCase("All");
     const bool filterAnalog = famTrim.equalsIgnoreCase("Analog") || famTrim.equalsIgnoreCase("Apollo Analog");
     const bool filterStudio = famTrim.equalsIgnoreCase("Studio") || famTrim.equalsIgnoreCase("Apollo Studio");
+    const bool filterHybrid = famTrim.equalsIgnoreCase("Hybrid")
+        || famTrim.equalsIgnoreCase("Apollo Hybrid")
+        || famTrim.equalsIgnoreCase("Custom Instruments");
     const bool filterVst3 = famTrim.equalsIgnoreCase("VST3")
         || famTrim.equalsIgnoreCase("VST3 Plugins")
         || famTrim.equalsIgnoreCase("Plugins");
-    const juce::String famNorm = (!filterAll && !filterAnalog && !filterStudio && !filterVst3)
+    const juce::String famNorm = (!filterAll && !filterAnalog && !filterStudio && !filterHybrid && !filterVst3)
         ? normalizeFamilyName(famTrim)
         : juce::String();
 
@@ -1721,6 +1815,21 @@ std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
                 results.push_back(studioItem);
         }
     }
+    else if (filterHybrid)
+    {
+        for (const auto& item : items)
+        {
+            if (item.sourceType == "apollo_inst" && matchesQuery(item))
+                results.push_back(item);
+        }
+        for (const auto& hybridItem : getBuiltInHybridPresets())
+        {
+            if (itemIndexById.find(hybridItem.id) != itemIndexById.end())
+                continue;
+            if (matchesQuery(hybridItem))
+                results.push_back(hybridItem);
+        }
+    }
     else
     {
         for (const auto& item : items)
@@ -1747,7 +1856,7 @@ std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
             results.push_back(item);
         }
 
-        // Include built-in Apollo Studio presets on explicit text queries (while keeping
+        // Include built-in Apollo Studio & Hybrid presets on explicit text queries (while keeping
         // empty-query "All" / family browse counts backward-compatible with Slice 10A/10B tests).
         if (!filterAnalog && !filterVst3 && !queryTokens.isEmpty())
         {
@@ -1760,6 +1869,16 @@ std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
                 if (!matchesQuery(studioItem))
                     continue;
                 results.push_back(studioItem);
+            }
+            for (const auto& hybridItem : getBuiltInHybridPresets())
+            {
+                if (itemIndexById.find(hybridItem.id) != itemIndexById.end())
+                    continue;
+                if (!filterAll && !hybridItem.family.equalsIgnoreCase(famNorm))
+                    continue;
+                if (!matchesQuery(hybridItem))
+                    continue;
+                results.push_back(hybridItem);
             }
         }
     }
@@ -1791,13 +1910,15 @@ const CatalogItem* InstrumentCatalog::findById(const juce::String& id) const
     auto it = itemIndexById.find(id);
     if (it != itemIndexById.end() && it->second < items.size())
         return &items[it->second];
-    return findBuiltInStudioPresetById(id);
+    if (auto* studio = findBuiltInStudioPresetById(id))
+        return studio;
+    return findBuiltInHybridPresetById(id);
 }
 
 bool InstrumentCatalog::isItemPlayable(const CatalogItem& item)
 {
     const juce::String st = item.sourceType.trim().toLowerCase();
-    if (st == "apollo_analog" || st == "apollo_studio" || st == "vst3")
+    if (st == "apollo_analog" || st == "apollo_studio" || st == "apollo_inst" || st == "vst3")
         return true;
 
     const juce::String trimmedPath = item.path.trim();

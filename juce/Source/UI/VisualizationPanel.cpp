@@ -11,6 +11,7 @@
 */
 
 #include "VisualizationPanel.h"
+#include "ExpansionBrowserPanel.h"
 #include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
 
@@ -667,6 +668,20 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     synthInspector->onPopOutToggled = [this](bool shouldPopOut) {
         setSynthInspectorPoppedOut(shouldPopOut);
     };
+    synthInspector->onOpenInstrumentDesignerRequested = [this]() {
+        const int targetIdx = (selectedTrackIndex >= 0) ? selectedTrackIndex : 0;
+        openGrandInstrumentDesignerForTrack(targetIdx);
+    };
+    {
+        juce::Component::SafePointer<VisualizationPanel> safePanel(this);
+        ExpansionBrowserPanel::setDefaultInstrumentDesignerHandler(
+            [safePanel](const juce::String& initialPatchId) {
+                if (safePanel == nullptr)
+                    return;
+                const int targetIdx = (safePanel->selectedTrackIndex >= 0) ? safePanel->selectedTrackIndex : 0;
+                safePanel->openGrandInstrumentDesignerForTrack(targetIdx, initialPatchId);
+            });
+    }
     synthInspector->onCollapseToggled = [this](bool /*isCollapsed*/) {
         resized();
         repaint();
@@ -1666,8 +1681,11 @@ VisualizationPanel::~VisualizationPanel()
         synthInspector->onDrumCategoryAuditionClicked = nullptr;
         synthInspector->onSynthAuditionTriggered = nullptr;
         synthInspector->onSynthAuditionStopped = nullptr;
+        synthInspector->onOpenInstrumentDesignerRequested = nullptr;
         synthInspector->onPreferredHeightChanged = nullptr;
     }
+
+    ExpansionBrowserPanel::setDefaultInstrumentDesignerHandler(nullptr);
 
     if (trackDeviceStrip != nullptr)
     {
@@ -1720,6 +1738,8 @@ VisualizationPanel::~VisualizationPanel()
         synthInspectorPopOutWindow->setVisible(false);
         synthInspectorPopOutWindow.reset();
     }
+
+    closeGrandInstrumentDesigner();
 
     if (neuralStemDialogWindow != nullptr)
     {
@@ -3623,6 +3643,175 @@ void VisualizationPanel::openSynthInspectorForTrack(int trackIndex)
             repaint();
             synthInspector->grabKeyboardFocus();
         }
+    }
+}
+
+void VisualizationPanel::openGrandInstrumentDesignerForTrack(int trackIndex, const juce::String& initialPatchId)
+{
+    const int idx = juce::jmax(0, trackIndex);
+    auto& ps = appState.getProjectState();
+    auto trackNode = ps.findTrackNode(idx);
+    const int audioCh = (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+        ? juce::jlimit(0, 15, static_cast<int>(trackNode.getProperty(Project::IDs::midiChannel)))
+        : juce::jlimit(0, 15, idx);
+    const juce::String trackName = (trackNode.isValid() && trackNode.hasProperty(Project::IDs::name))
+        ? trackNode.getProperty(Project::IDs::name).toString()
+        : ("Track " + juce::String(idx + 1));
+
+    // Resolve starting patch: explicit ID -> live track hybrid -> ProjectState JSON -> factory Grand Piano
+    std::optional<mmg::HybridInstrumentPatch> startingPatch;
+    if (initialPatchId.trim().isNotEmpty())
+        startingPatch = mmg::HybridInstrumentPatch::resolveById(initialPatchId.trim());
+    if (!startingPatch.has_value())
+        startingPatch = audioEngine.getTrackHybridInstrumentPatch(audioCh);
+    if (!startingPatch.has_value())
+    {
+        const auto savedJson = ps.getTrackHybridInstrumentJson(idx);
+        if (savedJson.isNotEmpty())
+            startingPatch = mmg::HybridInstrumentPatch::fromJsonString(savedJson);
+    }
+    if (!startingPatch.has_value())
+    {
+        const auto bank = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches();
+        startingPatch = bank.empty() ? mmg::HybridInstrumentPatch() : bank.front();
+    }
+
+    if (hybridDesigner == nullptr)
+        hybridDesigner = std::make_unique<UI::GrandInstrumentDesignerComponent>();
+
+    hybridDesigner->refreshTemplateList();
+    hybridDesigner->bindToTrack(idx, trackName, *startingPatch);
+    audioEngine.loadTrackHybridInstrument(audioCh, *startingPatch);
+
+    juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+
+    hybridDesigner->onPatchLiveChanged = [safeThis, audioCh](const mmg::HybridInstrumentPatch& patch)
+    {
+        if (safeThis == nullptr)
+            return;
+        safeThis->audioEngine.updateTrackHybridInstrument(audioCh, patch);
+    };
+
+    hybridDesigner->onPatchCommitted = [safeThis, idx, audioCh](const mmg::HybridInstrumentPatch& patch)
+    {
+        if (safeThis == nullptr)
+            return;
+        safeThis->audioEngine.updateTrackHybridInstrument(audioCh, patch);
+        auto& proj = safeThis->appState.getProjectState();
+        proj.setTrackHybridInstrumentJson(idx, patch.toJsonString(false), true);
+        proj.setInstrument(idx, patch.displayName, patch.id);
+        safeThis->refreshTrackDeviceStripFromProjectState();
+    };
+
+    hybridDesigner->onSaveToCatalogRequested = [safeThis](const mmg::HybridInstrumentPatch& patch, juce::String& outMessage) -> bool
+    {
+        if (safeThis == nullptr)
+            return false;
+        const auto slug = mmg::HybridInstrumentPatch::slugify(patch.displayName);
+        const auto outFile = mmg::HybridInstrumentPatch::getDefaultInstrumentsDir()
+            .getChildFile(slug + ".apollo_inst");
+        if (!mmg::HybridInstrumentPatch::saveToFile(patch, outFile))
+        {
+            outMessage = "Failed to save " + outFile.getFileName();
+            return false;
+        }
+        auto& catalog = safeThis->audioEngine.getInstrumentCatalog();
+        catalog.registerUserHybridPatch(patch, outFile);
+        catalog.saveToDisk();
+        outMessage = "Saved " + patch.id + " (" + outFile.getFileName() + ") and indexed in Catalog";
+        return true;
+    };
+
+    hybridDesigner->onAuditionRequested = [safeThis, audioCh](int midiNote, bool chordMode, bool roundRobinBurst)
+    {
+        if (safeThis == nullptr)
+            return;
+
+        if (!roundRobinBurst)
+        {
+            safeThis->audioEngine.triggerTrackSynthAudition(audioCh, midiNote, 0.85f, chordMode);
+            juce::Timer::callAfterDelay(650, [safeThis, audioCh]()
+            {
+                if (safeThis != nullptr)
+                    safeThis->audioEngine.stopTrackSynthAudition(audioCh);
+            });
+            return;
+        }
+
+        // 4-note repeated-strike burst to clearly hear round-robin micro-variation & key-release noise
+        for (int step = 0; step < 4; ++step)
+        {
+            const int startDelayMs = step * 240;
+            const int stopDelayMs  = startDelayMs + 160;
+            juce::Timer::callAfterDelay(startDelayMs, [safeThis, audioCh, midiNote]()
+            {
+                if (safeThis != nullptr)
+                    safeThis->audioEngine.triggerTrackSynthAudition(audioCh, midiNote, 0.82f, false);
+            });
+            juce::Timer::callAfterDelay(stopDelayMs, [safeThis, audioCh]()
+            {
+                if (safeThis != nullptr)
+                    safeThis->audioEngine.stopTrackSynthAudition(audioCh);
+            });
+        }
+    };
+
+    hybridDesigner->onAuditionStopped = [safeThis, audioCh]()
+    {
+        if (safeThis != nullptr)
+            safeThis->audioEngine.stopTrackSynthAudition(audioCh);
+    };
+
+    hybridDesigner->setScopeSampleProvider([safeThis, audioCh](float* dest, int numSamples) -> bool
+    {
+        if (safeThis == nullptr)
+            return false;
+        return safeThis->audioEngine.copyTrackSynthScopeSamples(audioCh, dest, numSamples);
+    });
+
+    if (hybridDesignerWindow == nullptr)
+    {
+        hybridDesignerWindow = std::make_unique<FloatingToolWindow>(
+            "Apollo Grand Instrument Designer - " + trackName,
+            AppColours::surface,
+            hybridDesigner.get());
+        hybridDesignerWindow->setResizeLimits(780, 560, 1440, 960);
+        hybridDesignerWindow->onWindowClosed = [safeThis]()
+        {
+            if (safeThis != nullptr)
+                safeThis->closeGrandInstrumentDesigner();
+        };
+    }
+    else
+    {
+        hybridDesignerWindow->setName("Apollo Grand Instrument Designer - " + trackName);
+        hybridDesignerWindow->setContentNonOwned(hybridDesigner.get(), false);
+    }
+
+    hybridDesignerWindow->present(UI::GrandInstrumentDesignerComponent::kDefaultWidth,
+                                  UI::GrandInstrumentDesignerComponent::kDefaultHeight,
+                                  this);
+    hybridDesigner->setVisible(true);
+    hybridDesigner->resized();
+}
+
+void VisualizationPanel::closeGrandInstrumentDesigner()
+{
+    if (hybridDesigner != nullptr)
+    {
+        hybridDesigner->onPatchLiveChanged = nullptr;
+        hybridDesigner->onPatchCommitted = nullptr;
+        hybridDesigner->onSaveToCatalogRequested = nullptr;
+        hybridDesigner->onAuditionRequested = nullptr;
+        hybridDesigner->onAuditionStopped = nullptr;
+        hybridDesigner->setScopeSampleProvider({});
+    }
+    if (hybridDesignerWindow != nullptr)
+    {
+        hybridDesignerWindow->onWindowClosed = nullptr;
+        hybridDesignerWindow->clearContentComponent();
+        hybridDesignerWindow->setVisible(false);
+        hybridDesignerWindow.reset();
     }
 }
 

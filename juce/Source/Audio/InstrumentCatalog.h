@@ -22,6 +22,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include "HybridInstrument.h"
 #include <map>
 #include <vector>
 
@@ -112,6 +113,18 @@ public:
 
     /** Finds a built-in Apollo Studio preset by exact ID (case-insensitive), or nullptr if not found. */
     static const CatalogItem* findBuiltInStudioPresetById(const juce::String& id);
+
+    /** Returns the 8 built-in Apollo Hybrid multi-layer presets (sourceType="apollo_inst"). */
+    static std::vector<CatalogItem> getBuiltInHybridPresets();
+
+    /** Finds a built-in Apollo Hybrid preset by exact ID (case-insensitive), or nullptr if not found. */
+    static const CatalogItem* findBuiltInHybridPresetById(const juce::String& id);
+
+    /** Discovers and indexes user-created ~/.apollo/instruments/*.apollo_inst patches. */
+    int refreshUserHybridInstruments(const juce::File& userDir = HybridInstrumentPatch::getDefaultInstrumentsDir());
+
+    /** Upserts a saved user .apollo_inst patch into the catalog immediately. */
+    bool registerUserHybridPatch(const HybridInstrumentPatch& patch, const juce::File& patchFile);
 
     /** Returns canonical family names in UI display order. */
     static juce::StringArray getCanonicalFamilies();

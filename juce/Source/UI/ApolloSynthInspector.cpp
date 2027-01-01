@@ -338,6 +338,15 @@ ApolloSynthInspector::ApolloSynthInspector()
     };
     addAndMakeVisible(popOutButton);
 
+    styleCompactControlButton(designerButton, "Open Grand Instrument Designer (Hybrid Multi-Layer Patch Workbench)");
+    designerButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFF5AD2C5));
+    designerButton.onClick = [this]()
+    {
+        if (onOpenInstrumentDesignerRequested)
+            onOpenInstrumentDesignerRequested();
+    };
+    addAndMakeVisible(designerButton);
+
     styleCompactControlButton(collapseButton, "Collapse / Expand Studio Synth Controls");
     collapseButton.onClick = [this]()
     {
@@ -2043,6 +2052,8 @@ void ApolloSynthInspector::resized()
         compareButton.setVisible(false);
         resetButton.setVisible(false);
         saveButton.setVisible(false);
+        designerButton.setVisible(false);
+        designerButton.setBounds(0, 0, 0, 0);
         popOutButton.setVisible(false);
         collapseButton.setVisible(false);
 
@@ -2165,7 +2176,7 @@ void ApolloSynthInspector::resized()
         }
     };
 
-    // Right: Collapse / PopOut
+    // Right: Collapse / PopOut / Grand Instrument Designer
     if (poppedOut)
     {
         collapseButton.setVisible(false);
@@ -2177,6 +2188,7 @@ void ApolloSynthInspector::resized()
         placeRightBtn(collapseButton, 20, 2);
         placeRightBtn(popOutButton, 20, 3);
     }
+    placeRightBtn(designerButton, 46, 3);
 
     const bool useNarrowPaging = (!isDockedCollapsed && !deepViewActive && bounds.getWidth() < kNarrowPagingThresholdPx);
     const int audBtnW = juce::jmax(34, juce::GlyphArrangement::getStringWidthInt(pillFont, "Aud") + 12);

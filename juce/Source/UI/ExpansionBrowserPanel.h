@@ -505,10 +505,22 @@ public:
 
         /** Optional Slice 10B callback fired when user clicks "Scan VST3". */
         virtual void scanVst3PluginsRequested() {}
+
+        /** Optional callback fired when user opens the Grand Instrument Designer. */
+        virtual void openInstrumentDesignerRequested(const juce::String& initialPatchId)
+        {
+            juce::ignoreUnused(initialPatchId);
+        }
     };
 
     void addListener(Listener* l) { listeners.add(l); }
     void removeListener(Listener* l) { listeners.remove(l); }
+
+    std::function<void(const juce::String& initialPatchId)> onOpenInstrumentDesignerRequested;
+
+    /** Process-wide fallback handler so "+ Design" opens the active Grand Instrument Designer
+        even when the parent host has not wired a per-instance callback. */
+    static void setDefaultInstrumentDesignerHandler(std::function<void(const juce::String& initialPatchId)> handler);
 
 private:
     //==============================================================================
@@ -544,6 +556,7 @@ private:
     juce::TextButton importButton { "Import Expansion..." };
     juce::TextButton scanButton { "Scan Folder..." };
     juce::TextButton scanVst3Button { "Scan VST3" };
+    juce::TextButton designInstrumentButton { "+ Design" };
     juce::TextButton refreshButton { "Refresh" };
     juce::ToggleButton copyIntoLibraryToggle { "Copy into Apollo Library" };
     juce::TextEditor searchBox;
@@ -551,7 +564,7 @@ private:
     juce::Label statusLabel { {}, "Browse Apollo Analog presets, scan VST3 plugins, or import a pack folder." };
 
     // Family filter pills
-    juce::StringArray familyFilterNames { "All", "Analog", "VST3", "Drums", "Bass", "Keys", "Lead", "Pad", "Brass", "Strings" };
+    juce::StringArray familyFilterNames { "All", "Hybrid", "Analog", "VST3", "Drums", "Bass", "Keys", "Lead", "Pad", "Brass", "Strings" };
     juce::OwnedArray<juce::TextButton> familyFilterButtons;
     juce::String activeFamilyFilter { "All" };
     bool vst3Scanning = false;

@@ -168,6 +168,12 @@ public:
             popOutButton.onClick();
     }
 
+    void clickDesignerButtonForTest()
+    {
+        if (designerButton.isEnabled() && designerButton.onClick)
+            designerButton.onClick();
+    }
+
     void clickEnginePillForTest(const juce::String& engineName);
     void setDeepViewActiveForTest(bool active);
     void setDeepParamForTest(const juce::String& paramKey, float value, bool commit);
@@ -212,6 +218,7 @@ public:
     std::function<void()> onResetMacrosRequested;
     std::function<void(const juce::String& presetId)> onPresetSelected;
     std::function<void(bool shouldPopOut)> onPopOutToggled;
+    std::function<void()> onOpenInstrumentDesignerRequested;
     std::function<void(bool isCollapsed)> onCollapseToggled;
     std::function<void()> onSwitchToLiveMixRequested;
 
@@ -426,6 +433,7 @@ private:
     juce::TextButton resetButton { "Reset" };
     juce::TextButton saveButton { "Save" };
     juce::TextButton popOutButton { "^" };
+    juce::TextButton designerButton { "Design" };
     juce::TextButton collapseButton { "v" };
 
     // 8 Macro rotary sliders + labels (Studio Macro mode)

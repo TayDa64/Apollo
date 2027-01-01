@@ -22,6 +22,7 @@
 #include "Agent/AgentTypes.h"
 #include "RecentFilesPanel.h"
 #include "ApolloSynthInspector.h"
+#include "GrandInstrumentDesignerComponent.h"
 #include "AudioStemInspector.h"
 #include "TrackDeviceStrip.h"
 #include "FloatingToolWindow.h"
@@ -151,6 +152,9 @@ public:
     bool isSynthInspectorPoppedOut() const noexcept { return synthInspector != nullptr && synthInspector->isPoppedOut(); }
     bool hasSynthInspectorPopOutWindow() const noexcept { return synthInspectorPopOutWindow != nullptr; }
     UI::ApolloSynthInspector* getSynthInspectorForTest() { return synthInspector.get(); }
+    UI::GrandInstrumentDesignerComponent* getHybridDesignerForTest() { return hybridDesigner.get(); }
+    void openGrandInstrumentDesignerForTrack(int trackIndex, const juce::String& initialPatchId = {});
+    void closeGrandInstrumentDesigner();
     bool isDefaultSynthGroupVisible() const noexcept { return defaultSynthGroup.isVisible(); }
     void setSynthInspectorPoppedOutForTest(bool shouldPopOut) { setSynthInspectorPoppedOut(shouldPopOut); }
     void simulateSynthPopOutWindowClosedForTest();
@@ -536,6 +540,9 @@ private:
     // Slice 10D-2: Compact Apollo Studio Synth Inspector (additive; defaultSynthGroup untouched)
     std::unique_ptr<UI::ApolloSynthInspector> synthInspector;
     std::unique_ptr<FloatingToolWindow> synthInspectorPopOutWindow;
+    // Grand Instrument Configurator: Floating multi-layer hybrid instrument workbench
+    std::unique_ptr<UI::GrandInstrumentDesignerComponent> hybridDesigner;
+    std::unique_ptr<FloatingToolWindow> hybridDesignerWindow;
     bool isUpdatingSynthInspector = false;
     bool isChangingSynthPopOut = false;
 

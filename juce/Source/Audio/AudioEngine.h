@@ -25,6 +25,7 @@
 #include "Processors/DelayProcessor.h"
 #include "ExpansionInstrumentLoader.h"
 #include "ApolloAnalogSynth.h"
+#include "HybridInstrument.h"
 #include "HostedPluginInstrument.h"
 #include "PluginHostManager.h"
 #include "InstrumentCatalog.h"
@@ -787,6 +788,13 @@ public:
                                     bool preserveCachedMacros = false,
                                     bool preserveCachedDeepParams = false);
 
+        // Load or live-update an Apollo Grand Hybrid multi-layer instrument (.apollo_inst)
+        bool loadHybridInstrument(const HybridInstrumentPatch& patch,
+                                  const SF2Instrument* sharedMasterSf2 = nullptr);
+        bool updateHybridInstrument(const HybridInstrumentPatch& patch,
+                                    const SF2Instrument* sharedMasterSf2 = nullptr);
+        std::optional<HybridInstrumentPatch> getHybridInstrumentPatch() const;
+
         // Per-track 8-macro Studio Synth controls (lock-free atomic live updates + preset reset)
         bool setSynthMacro(int macroIndex, float value01);
         bool setSynthMacro(const juce::String& name, float value01);
@@ -825,7 +833,7 @@ public:
         void resetToCleanState();
 
         // Active instrument type enumeration
-        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog, HostedPlugin };
+        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog, HostedPlugin, HybridInstrument };
 
         // Mark track as an MPC Sample Track (audio is rendered exclusively by MpcPadSampler; default sine never plays)
         void setMpcSampleTrack(bool enabled);
@@ -840,6 +848,7 @@ public:
         bool isUsingSF2() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded(); }
         bool isUsingSFZ() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SFZ && sfzInstrument && sfzInstrument->isLoaded(); }
         bool isUsingApolloAnalog() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::ApolloAnalog && analogSynth != nullptr; }
+        bool isUsingHybridInstrument() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::HybridInstrument && hybridInstrument != nullptr; }
         bool isUsingHostedPlugin() const noexcept { return activeInstrumentType == InstrumentType::HostedPlugin && hostedPlugin != nullptr; }
         bool isUsingDefaultSynth() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
         bool isUsingSingleSample() const noexcept { return usingSingleSample; }
@@ -975,6 +984,11 @@ public:
         std::unique_ptr<ApolloAnalogSynth> analogSynth;
         std::atomic<ApolloAnalogSynth*> fastAnalogSynth { nullptr };
         std::atomic<bool> fastApolloAnalogActive { false };
+
+        // Grand Hybrid Multi-Layer Instrument (.apollo_inst / apollo_instrument_v1)
+        std::unique_ptr<HybridInstrument> hybridInstrument;
+        std::atomic<HybridInstrument*> fastHybridInstrument { nullptr };
+        std::atomic<bool> fastHybridActive { false };
         std::array<std::atomic<float>, ApolloAnalogSynth::kNumMacros> cachedSynthMacros {};
         std::atomic<bool> hasCachedSynthMacros { false };
         mutable juce::SpinLock cachedDeepParamsLock;
@@ -1211,10 +1225,16 @@ public:
 
     /** Track active instrument type helpers (thread-safe, for UI reconciliation and G1 gates). */
     bool isTrackUsingApolloAnalog(int trackIndex) const;
+    bool isTrackUsingHybridInstrument(int trackIndex) const;
     bool isTrackUsingSF2(int trackIndex) const;
     bool isTrackUsingSFZ(int trackIndex) const;
     bool isTrackUsingExpansionSampler(int trackIndex) const;
     bool isTrackUsingDefaultSynth(int trackIndex) const;
+
+    /** Load or live-update an Apollo Grand Hybrid multi-layer instrument (.apollo_inst) onto a track. */
+    bool loadTrackHybridInstrument(int trackIndex, const HybridInstrumentPatch& patch);
+    bool updateTrackHybridInstrument(int trackIndex, const HybridInstrumentPatch& patch);
+    std::optional<HybridInstrumentPatch> getTrackHybridInstrumentPatch(int trackIndex) const;
 
     /** Load a custom IHostedInstrument onto a track (used for VST3 hosting & headless E2E tests). */
     bool loadTrackHostedInstrument(int trackIndex,

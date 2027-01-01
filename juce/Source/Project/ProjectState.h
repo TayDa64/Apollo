@@ -140,6 +140,8 @@ namespace Project
         // Slice 16C: Optional sparse JSON for Apollo Studio Synth deep params & drum overrides
         // (absent/empty on unmodified and legacy tracks)
         static const juce::Identifier synthDeepParamsJson("synthDeepParamsJson");
+        // Grand Instrument Configurator: Optional inline apollo_instrument_v1 JSON for custom hybrid tracks
+        static const juce::Identifier hybridInstrumentJson("hybridInstrumentJson");
         
         // MPC 16-Pad Deck
         static const juce::Identifier MPC_PADS("MPC_PADS");
@@ -467,6 +469,8 @@ namespace Project
         // Apollo Studio Synth Deep Params & Default Synth Undoable Persistence (Slice 16C)
         void setTrackSynthDeepParamsJson(int trackIndex, const juce::String& jsonStr, bool useUndo = true);
         juce::String getTrackSynthDeepParamsJson(int trackIndex) const;
+        void setTrackHybridInstrumentJson(int trackIndex, const juce::String& jsonStr, bool useUndo = true);
+        juce::String getTrackHybridInstrumentJson(int trackIndex) const;
         void setTrackDefaultSynthControl(int trackIndex, const juce::Identifier& propId, const juce::var& val, bool useUndo = true);
 
         //==============================================================================

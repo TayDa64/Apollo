@@ -9,6 +9,8 @@
 */
 
 #include "DawToolExecutor.h"
+#include "../Audio/HybridInstrument.h"
+#include "../Audio/InstrumentCatalog.h"
 #include "../UI/Mixer/MixerFaderLaw.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <algorithm>
@@ -302,6 +304,9 @@ namespace Project
             || norm == "transpose_track_notes"
             || norm == "scale_track_velocity"
             || norm == "quantize_track_notes"
+            || norm == "create_hybrid_instrument"
+            || norm == "tweak_hybrid_instrument"
+            || norm == "assign_hybrid_instrument"
             || norm == "sandbox_exec";
     }
 
@@ -1054,6 +1059,227 @@ namespace Project
                     result.appliedSummaries.add(action.summary.isNotEmpty()
                                                 ? action.summary
                                                 : ("Quantize " + trackName + " to " + juce::String(gridBeats, 3) + " beats"));
+                    continue;
+                }
+            }
+
+            //------------------------------------------------------------------
+            // Grand Hybrid Instrument Tools (create / tweak / assign .apollo_inst)
+            //------------------------------------------------------------------
+            if (tool == "create_hybrid_instrument"
+                || tool == "tweak_hybrid_instrument"
+                || tool == "assign_hybrid_instrument")
+            {
+                auto applyPatchTweaks = [](mmg::HybridInstrumentPatch& patch, const juce::DynamicObject* pObj)
+                {
+                    if (pObj == nullptr)
+                        return;
+                    if (pObj->hasProperty("description"))
+                        patch.description = pObj->getProperty("description").toString().substring(0, 240);
+                    if (pObj->hasProperty("master_gain_db"))
+                        patch.masterGainDb = static_cast<float>(static_cast<double>(pObj->getProperty("master_gain_db")));
+
+                    if (auto* artObj = pObj->getProperty("articulation").getDynamicObject())
+                    {
+                        if (artObj->hasProperty("legato_mode"))
+                            patch.articulation.legatoMode = mmg::HybridInstrumentPatch::legatoModeFromString(artObj->getProperty("legato_mode").toString());
+                        if (artObj->hasProperty("portamento_ms"))
+                            patch.articulation.portamentoMs = static_cast<float>(static_cast<double>(artObj->getProperty("portamento_ms")));
+                        if (artObj->hasProperty("retrigger_on_legato"))
+                            patch.articulation.retriggerOnLegato = static_cast<bool>(artObj->getProperty("retrigger_on_legato"));
+                        if (artObj->hasProperty("vibrato_rate_hz"))
+                            patch.articulation.vibratoRateHz = static_cast<float>(static_cast<double>(artObj->getProperty("vibrato_rate_hz")));
+                        if (artObj->hasProperty("vibrato_depth_cents"))
+                            patch.articulation.vibratoDepthCents = static_cast<float>(static_cast<double>(artObj->getProperty("vibrato_depth_cents")));
+                        if (artObj->hasProperty("vibrato_delay_ms"))
+                            patch.articulation.vibratoDelayMs = static_cast<float>(static_cast<double>(artObj->getProperty("vibrato_delay_ms")));
+                        if (artObj->hasProperty("vibrato_mod_wheel_depth_cents"))
+                            patch.articulation.vibratoModWheelDepthCents = static_cast<float>(static_cast<double>(artObj->getProperty("vibrato_mod_wheel_depth_cents")));
+                        if (artObj->hasProperty("release_noise_type"))
+                            patch.articulation.releaseNoiseType = mmg::HybridInstrumentPatch::releaseNoiseTypeFromString(artObj->getProperty("release_noise_type").toString());
+                        if (artObj->hasProperty("release_noise_level"))
+                            patch.articulation.releaseNoiseLevel = static_cast<float>(static_cast<double>(artObj->getProperty("release_noise_level")));
+                        if (artObj->hasProperty("release_noise_tone"))
+                            patch.articulation.releaseNoiseTone = static_cast<float>(static_cast<double>(artObj->getProperty("release_noise_tone")));
+                        if (artObj->hasProperty("round_robin_depth"))
+                            patch.articulation.roundRobinDepth = static_cast<float>(static_cast<double>(artObj->getProperty("round_robin_depth")));
+                        if (artObj->hasProperty("round_robin_pitch_cents"))
+                            patch.articulation.roundRobinPitchCents = static_cast<float>(static_cast<double>(artObj->getProperty("round_robin_pitch_cents")));
+                        if (artObj->hasProperty("round_robin_brightness_pct"))
+                            patch.articulation.roundRobinBrightnessPct = static_cast<float>(static_cast<double>(artObj->getProperty("round_robin_brightness_pct")));
+                        if (artObj->hasProperty("round_robin_level_db"))
+                            patch.articulation.roundRobinLevelDb = static_cast<float>(static_cast<double>(artObj->getProperty("round_robin_level_db")));
+                    }
+
+                    if (auto* bodyObj = pObj->getProperty("body_resonator").getDynamicObject())
+                    {
+                        if (bodyObj->hasProperty("preset"))
+                        {
+                            const auto preset = mmg::HybridInstrumentPatch::bodyPresetFromString(bodyObj->getProperty("preset").toString());
+                            const float mix = bodyObj->hasProperty("mix")
+                                ? static_cast<float>(static_cast<double>(bodyObj->getProperty("mix")))
+                                : (patch.bodyResonator.mix > 0.05f ? patch.bodyResonator.mix : 0.42f);
+                            patch.bodyResonator = mmg::BodyResonatorSpec::fromPreset(preset, mix);
+                        }
+                        if (bodyObj->hasProperty("mix"))
+                            patch.bodyResonator.mix = static_cast<float>(static_cast<double>(bodyObj->getProperty("mix")));
+                    }
+
+                    if (auto* tweaksArr = pObj->getProperty("layer_tweaks").getArray())
+                    {
+                        for (const auto& tVar : *tweaksArr)
+                        {
+                            if (auto* tObj = tVar.getDynamicObject())
+                            {
+                                const int idx = static_cast<int>(tObj->getProperty("layer_index"));
+                                if (idx < 0 || idx >= static_cast<int>(patch.layers.size()))
+                                    continue;
+                                auto& layer = patch.layers[static_cast<size_t>(idx)];
+                                if (tObj->hasProperty("enabled"))          layer.enabled = static_cast<bool>(tObj->getProperty("enabled"));
+                                if (tObj->hasProperty("level_db"))         layer.levelDb = static_cast<float>(static_cast<double>(tObj->getProperty("level_db")));
+                                if (tObj->hasProperty("pan"))              layer.pan = static_cast<float>(static_cast<double>(tObj->getProperty("pan")));
+                                if (tObj->hasProperty("detune_cents"))     layer.detuneCents = static_cast<float>(static_cast<double>(tObj->getProperty("detune_cents")));
+                                if (tObj->hasProperty("filter_cutoff_hz")) layer.filterCutoffHz = static_cast<float>(static_cast<double>(tObj->getProperty("filter_cutoff_hz")));
+                                if (tObj->hasProperty("filter_resonance")) layer.filterResonance = static_cast<float>(static_cast<double>(tObj->getProperty("filter_resonance")));
+                            }
+                        }
+                    }
+
+                    patch.clampToValidBounds();
+                };
+
+                if (tool == "assign_hybrid_instrument")
+                {
+                    auto trackNode = resolveTrackNode(mixerNode, params->getProperty("track"), action.target);
+                    if (!trackNode.isValid() || ProjectState::isAudioTrack(trackNode))
+                    {
+                        ++result.skippedCount;
+                        result.rejectedReasons.add("assign_hybrid_instrument: valid MIDI track not found");
+                        continue;
+                    }
+                    const juce::String patchId = params->getProperty("patch_id").toString().trim();
+                    auto resolved = mmg::HybridInstrumentPatch::resolveById(patchId);
+                    if (!resolved.has_value())
+                    {
+                        ++result.skippedCount;
+                        result.rejectedReasons.add("assign_hybrid_instrument: unknown patch_id (" + patchId + ")");
+                        continue;
+                    }
+
+                    ensureTransaction();
+                    trackNode.setProperty(IDs::midiInstrumentName, resolved->displayName, &undo);
+                    trackNode.setProperty(IDs::instrumentId, resolved->id, &undo);
+                    trackNode.setProperty(IDs::hybridInstrumentJson, resolved->toJsonString(false), &undo);
+                    result.instrumentChanged = true;
+                    result.lastHybridPatchId = resolved->id;
+                    ++result.appliedCount;
+                    result.appliedSummaries.add(action.summary.isNotEmpty()
+                                                ? action.summary
+                                                : ("Assign " + resolved->displayName + " to " + trackNode.getProperty(IDs::name).toString()));
+                    continue;
+                }
+
+                if (tool == "create_hybrid_instrument")
+                {
+                    mmg::HybridInstrumentPatch patch;
+                    const juce::String baseId = params->getProperty("base_template").toString().trim();
+                    if (auto base = mmg::HybridInstrumentPatch::resolveById(baseId))
+                    {
+                        patch = *base;
+                    }
+                    else
+                    {
+                        const auto bank = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches();
+                        patch = bank.empty() ? mmg::HybridInstrumentPatch() : bank.front();
+                    }
+
+                    const juce::String dispName = params->getProperty("display_name").toString().trim();
+                    if (dispName.isNotEmpty())
+                        patch.displayName = dispName.substring(0, 80);
+                    const juce::String family = params->getProperty("family").toString().trim();
+                    if (family.isNotEmpty())
+                        patch.family = family;
+                    patch.id = "user_inst:" + mmg::HybridInstrumentPatch::slugify(patch.displayName);
+                    patch.author = "Apollo Producer Agent";
+
+                    if (auto* lArr = params->getProperty("layers").getArray())
+                    {
+                        if (!lArr->isEmpty())
+                        {
+                            patch.layers.clear();
+                            const int n = juce::jmin(mmg::HybridInstrumentPatch::kMaxLayers, lArr->size());
+                            for (int i = 0; i < n; ++i)
+                                patch.layers.push_back(mmg::HybridLayerSpec::fromJsonVar(lArr->getReference(i), i));
+                        }
+                    }
+
+                    applyPatchTweaks(patch, params);
+
+                    const bool saveDisk = !params->hasProperty("save_to_disk")
+                        || static_cast<bool>(params->getProperty("save_to_disk"));
+                    if (saveDisk)
+                    {
+                        const auto outFile = mmg::HybridInstrumentPatch::getDefaultInstrumentsDir()
+                            .getChildFile(mmg::HybridInstrumentPatch::slugify(patch.displayName) + ".apollo_inst");
+                        mmg::HybridInstrumentPatch::saveToFile(patch, outFile);
+                    }
+
+                    auto trackNode = resolveTrackNode(mixerNode, params->getProperty("track"), action.target);
+                    if (trackNode.isValid() && !ProjectState::isAudioTrack(trackNode))
+                    {
+                        ensureTransaction();
+                        trackNode.setProperty(IDs::midiInstrumentName, patch.displayName, &undo);
+                        trackNode.setProperty(IDs::instrumentId, patch.id, &undo);
+                        trackNode.setProperty(IDs::hybridInstrumentJson, patch.toJsonString(false), &undo);
+                    }
+
+                    result.instrumentChanged = true;
+                    result.lastHybridPatchId = patch.id;
+                    ++result.appliedCount;
+                    result.appliedSummaries.add(action.summary.isNotEmpty()
+                                                ? action.summary
+                                                : ("Create hybrid instrument " + patch.displayName + " (" + patch.id + ")"));
+                    continue;
+                }
+
+                if (tool == "tweak_hybrid_instrument")
+                {
+                    auto trackNode = resolveTrackNode(mixerNode, params->getProperty("track"), action.target);
+                    if (!trackNode.isValid() || ProjectState::isAudioTrack(trackNode))
+                    {
+                        ++result.skippedCount;
+                        result.rejectedReasons.add("tweak_hybrid_instrument: valid MIDI track not found");
+                        continue;
+                    }
+
+                    std::optional<mmg::HybridInstrumentPatch> patch;
+                    const juce::String existingJson = trackNode.getProperty(IDs::hybridInstrumentJson).toString().trim();
+                    if (existingJson.isNotEmpty())
+                        patch = mmg::HybridInstrumentPatch::fromJsonString(existingJson);
+                    if (!patch.has_value())
+                    {
+                        const juce::String instId = trackNode.getProperty(IDs::instrumentId).toString().trim();
+                        if (mmg::HybridInstrumentPatch::isHybridInstrumentId(instId))
+                            patch = mmg::HybridInstrumentPatch::resolveById(instId);
+                    }
+                    if (!patch.has_value())
+                    {
+                        const auto bank = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches();
+                        patch = bank.empty() ? mmg::HybridInstrumentPatch() : bank.front();
+                    }
+
+                    applyPatchTweaks(*patch, params);
+
+                    ensureTransaction();
+                    trackNode.setProperty(IDs::midiInstrumentName, patch->displayName, &undo);
+                    trackNode.setProperty(IDs::instrumentId, patch->id, &undo);
+                    trackNode.setProperty(IDs::hybridInstrumentJson, patch->toJsonString(false), &undo);
+                    result.instrumentChanged = true;
+                    result.lastHybridPatchId = patch->id;
+                    ++result.appliedCount;
+                    result.appliedSummaries.add(action.summary.isNotEmpty()
+                                                ? action.summary
+                                                : ("Tweak hybrid instrument on " + trackNode.getProperty(IDs::name).toString()));
                     continue;
                 }
             }

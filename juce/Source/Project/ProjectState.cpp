@@ -2790,6 +2790,52 @@ namespace Project
         return track.getProperty(IDs::synthDeepParamsJson).toString();
     }
 
+    void ProjectState::setTrackHybridInstrumentJson(int trackIndex, const juce::String& jsonStr, bool useUndo)
+    {
+        if (trackIndex < 0)
+            return;
+
+        const juce::String trimmed = jsonStr.trim();
+        auto track = trimmed.isEmpty() ? findTrackNode(trackIndex) : getTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return;
+
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+
+        if (trimmed.isEmpty())
+        {
+            if (!track.hasProperty(IDs::hybridInstrumentJson))
+                return;
+
+            if (useUndo)
+                undoManager.beginNewTransaction("Clear Hybrid Instrument");
+            track.removeProperty(IDs::hybridInstrumentJson, um);
+            return;
+        }
+
+        if (track.hasProperty(IDs::hybridInstrumentJson)
+            && track.getProperty(IDs::hybridInstrumentJson).toString() == trimmed)
+        {
+            return;
+        }
+
+        if (useUndo)
+            undoManager.beginNewTransaction("Update Hybrid Instrument");
+        track.setProperty(IDs::hybridInstrumentJson, trimmed, um);
+    }
+
+    juce::String ProjectState::getTrackHybridInstrumentJson(int trackIndex) const
+    {
+        if (trackIndex < 0)
+            return {};
+
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track) || !track.hasProperty(IDs::hybridInstrumentJson))
+            return {};
+
+        return track.getProperty(IDs::hybridInstrumentJson).toString();
+    }
+
     void ProjectState::setTrackDefaultSynthControl(int trackIndex,
                                                    const juce::Identifier& propId,
                                                    const juce::var& val,

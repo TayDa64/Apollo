@@ -354,6 +354,7 @@ void ExpansionInstrumentList::applyFilter()
     filteredInstruments.clear();
 
     const bool filterAll = familyFilter.isEmpty() || familyFilter.equalsIgnoreCase("All");
+    const bool filterHybrid = familyFilter.equalsIgnoreCase("Hybrid");
     const bool filterAnalog = familyFilter.equalsIgnoreCase("Analog");
     const bool filterVst3 = familyFilter.equalsIgnoreCase("VST3");
     const juce::String familyLower = familyFilter.toLowerCase();
@@ -361,7 +362,12 @@ void ExpansionInstrumentList::applyFilter()
 
     for (const auto& inst : allInstruments)
     {
-        if (filterAnalog)
+        if (filterHybrid)
+        {
+            if (inst.sourceType != "apollo_inst" && !mmg::HybridInstrumentPatch::isHybridInstrumentId(inst.id))
+                continue;
+        }
+        else if (filterAnalog)
         {
             if (inst.sourceType != "apollo_analog" && !inst.expansion.equalsIgnoreCase("Apollo Analog"))
                 continue;
@@ -689,6 +695,21 @@ void ResolutionTestPanel::onTestClicked()
 // ExpansionBrowserPanel
 //==============================================================================
 
+namespace
+{
+std::function<void(const juce::String& initialPatchId)>& getDefaultInstrumentDesignerHandler()
+{
+    static std::function<void(const juce::String& initialPatchId)> handler;
+    return handler;
+}
+} // namespace
+
+void ExpansionBrowserPanel::setDefaultInstrumentDesignerHandler(
+    std::function<void(const juce::String& initialPatchId)> handler)
+{
+    getDefaultInstrumentDesignerHandler() = std::move(handler);
+}
+
 ExpansionBrowserPanel::ExpansionBrowserPanel()
 {
     // Window header
@@ -718,6 +739,25 @@ ExpansionBrowserPanel::ExpansionBrowserPanel()
     scanVst3Button.setTooltip("Scan installed native VST3 instrument plugins (crash-safe background scan)");
     scanVst3Button.onClick = [this] { onScanVst3Clicked(); };
     addAndMakeVisible(scanVst3Button);
+
+    designInstrumentButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    designInstrumentButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFF5AD2C5));
+    designInstrumentButton.setTooltip("Open Grand Instrument Designer to create or edit a custom .apollo_inst hybrid instrument");
+    designInstrumentButton.onClick = [this]()
+    {
+        juce::String initialId;
+        if (const auto* sel = instrumentList.getSelectedInstrument())
+        {
+            if (mmg::HybridInstrumentPatch::isHybridInstrumentId(sel->id) || sel->sourceType == "apollo_inst")
+                initialId = sel->id;
+        }
+        if (onOpenInstrumentDesignerRequested)
+            onOpenInstrumentDesignerRequested(initialId);
+        else if (auto& defaultHandler = getDefaultInstrumentDesignerHandler())
+            defaultHandler(initialId);
+        listeners.call(&Listener::openInstrumentDesignerRequested, initialId);
+    };
+    addAndMakeVisible(designInstrumentButton);
 
     refreshButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     refreshButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
@@ -845,6 +885,8 @@ void ExpansionBrowserPanel::resized()
     scanButton.setBounds(toolbar.removeFromLeft(100));
     toolbar.removeFromLeft(6);
     scanVst3Button.setBounds(toolbar.removeFromLeft(88));
+    toolbar.removeFromLeft(6);
+    designInstrumentButton.setBounds(toolbar.removeFromLeft(78));
     toolbar.removeFromLeft(6);
     refreshButton.setBounds(toolbar.removeFromLeft(68));
     toolbar.removeFromLeft(8);

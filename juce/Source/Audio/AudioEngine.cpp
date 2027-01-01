@@ -456,7 +456,10 @@ float AudioEngine::Track::getDefaultSynthParam(DefaultSynthParam param) const no
 AudioEngine::Track::~Track()
 {
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     fastAnalogSynth.store(nullptr, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
+    fastHybridInstrument.store(nullptr, std::memory_order_release);
 }
 
 void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
@@ -482,6 +485,8 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         sfzInstrument->setSampleRate(currentSampleRate);
     if (analogSynth)
         analogSynth->prepare(currentSampleRate, currentBufferSize);
+    if (hybridInstrument)
+        hybridInstrument->prepare(currentSampleRate, currentBufferSize);
     if (hostedPlugin)
         hostedPlugin->prepare(currentSampleRate, currentBufferSize);
 
@@ -549,6 +554,13 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
             analogSynth->allNotesOff();
         else
             analogSynth->reset();
+    }
+    if (hybridInstrument)
+    {
+        if (allowTailOff)
+            hybridInstrument->allNotesOff();
+        else
+            hybridInstrument->reset();
     }
     if (hostedPlugin)
     {
@@ -1071,6 +1083,83 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 }
                 break;
 
+            case InstrumentType::HybridInstrument:
+                if (hybridInstrument)
+                {
+                    hybridInstrument->setPitchBendRange(lastPitchRangeSemitones.load(std::memory_order_relaxed));
+
+                    if (midiBuffer.isEmpty() && numDrained == 0)
+                    {
+                        hybridInstrument->renderNextBlock(tempBuffer, 0, numSamples);
+                    }
+                    else
+                    {
+                        int cursor = 0;
+                        auto it = midiBuffer.begin();
+                        const auto end = midiBuffer.end();
+                        int eIdx = 0;
+
+                        while (it != end || eIdx < numDrained)
+                        {
+                            const int midiPos = (it != end)
+                                ? juce::jlimit(cursor, numSamples, (*it).samplePosition)
+                                : (numSamples + 1);
+                            const int exprPos = (eIdx < numDrained)
+                                ? juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset)
+                                : (numSamples + 1);
+                            const int nextPos = juce::jmin(midiPos, exprPos);
+
+                            if (nextPos > cursor && nextPos <= numSamples)
+                            {
+                                hybridInstrument->renderNextBlock(tempBuffer, cursor, nextPos - cursor);
+                                cursor = nextPos;
+                            }
+
+                            struct DeferredHybridNoteOn
+                            {
+                                int note;
+                                float velocity;
+                            };
+                            std::array<DeferredHybridNoteOn, 64> deferredNoteOns {};
+                            int numDeferredNoteOns = 0;
+
+                            while (it != end && juce::jlimit(cursor, numSamples, (*it).samplePosition) == nextPos)
+                            {
+                                const auto msg = (*it).getMessage();
+                                if (msg.isNoteOn() && msg.getVelocity() > 0)
+                                {
+                                    if (numDeferredNoteOns < static_cast<int>(deferredNoteOns.size()))
+                                        deferredNoteOns[(size_t)numDeferredNoteOns++] = { msg.getNoteNumber(), msg.getFloatVelocity() };
+                                    else
+                                        hybridInstrument->noteOn(msg.getNoteNumber(), msg.getFloatVelocity());
+                                }
+                                else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+                                {
+                                    hybridInstrument->noteOff(msg.getNoteNumber());
+                                }
+                                ++it;
+                            }
+
+                            while (eIdx < numDrained
+                                   && juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset) == nextPos)
+                            {
+                                const auto& ev = drainedEvents[(size_t)eIdx++];
+                                if (ev.kind == ExpressiveKind::PitchWheel)
+                                    hybridInstrument->setPitchWheel(ev.value1);
+                                else if (ev.kind == ExpressiveKind::ControlChange)
+                                    hybridInstrument->handleControlChange(ev.value1, ev.value2);
+                            }
+
+                            for (int i = 0; i < numDeferredNoteOns; ++i)
+                                hybridInstrument->noteOn(deferredNoteOns[(size_t)i].note, deferredNoteOns[(size_t)i].velocity);
+                        }
+
+                        if (cursor < numSamples)
+                            hybridInstrument->renderNextBlock(tempBuffer, cursor, numSamples - cursor);
+                    }
+                }
+                break;
+
             case InstrumentType::HostedPlugin:
                 if (hostedPlugin)
                 {
@@ -1381,6 +1470,16 @@ void AudioEngine::Track::chokeNote(int note, int sampleOffset)
             }
             break;
 
+        case InstrumentType::HybridInstrument:
+            if (hybridInstrument)
+            {
+                if (clampedOffset > 0 || !midiBuffer.isEmpty() || hasPendingExpressiveEvents())
+                    midiBuffer.addEvent(juce::MidiMessage::noteOff(1, note), clampedOffset);
+                else
+                    hybridInstrument->noteOff(note);
+            }
+            break;
+
         case InstrumentType::MpcSampleTrack:
             break;
 
@@ -1482,6 +1581,7 @@ bool AudioEngine::Track::loadInstrument(const InstrumentDefinition& definition,
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::ExpansionSampler;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     updateInferredBusGroup();
 
     DBG("Track " << id << ": Loaded " << currentInstrumentName << " (" << currentInstrumentId << ")");
@@ -1572,6 +1672,7 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset, const ju
 
     activeInstrumentType = InstrumentType::SF2;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     updateInferredBusGroup();
     usingSingleSample = false;
@@ -1621,6 +1722,7 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
     // Disarm lock-free Apollo Analog fast-path BEFORE silencing/resetting;
     // keep analogSynth alive until ~Track() per AudioEngine.h invariant.
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     if (analogSynth)
     {
         analogSynth->allSoundOff();
@@ -1660,6 +1762,7 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
 
     activeInstrumentType = InstrumentType::SF2;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = true;
@@ -1714,6 +1817,7 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& 
     currentInstrumentName = sfzFile.getFileNameWithoutExtension();
     activeInstrumentType = InstrumentType::SFZ;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
@@ -1826,6 +1930,9 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId,
     currentInstrumentId = info.id;
     currentInstrumentName = info.displayName;
     activeInstrumentType = InstrumentType::ApolloAnalog;
+    fastHybridActive.store(false, std::memory_order_release);
+    if (hybridInstrument)
+        hybridInstrument->reset();
     fastApolloAnalogActive.store(true, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
@@ -1834,6 +1941,78 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId,
 
     DBG("Track " << id << ": Loaded Apollo Studio/Analog preset " << info.id << " (" << info.displayName << ")");
     return true;
+}
+
+bool AudioEngine::Track::loadHybridInstrument(const HybridInstrumentPatch& patch,
+                                              const SF2Instrument* sharedMasterSf2)
+{
+    const juce::ScopedLock sl(trackLock);
+
+    if (!hybridInstrument)
+    {
+        hybridInstrument = std::make_unique<HybridInstrument>();
+        fastHybridInstrument.store(hybridInstrument.get(), std::memory_order_release);
+    }
+
+    const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+    const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
+    hybridInstrument->prepare(sr, bs);
+
+    midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
+    simpleSynth.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
+    if (analogSynth)
+        analogSynth->allSoundOff();
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
+
+    if (!hybridInstrument->loadPatch(patch, sharedMasterSf2))
+        return false;
+
+    currentInstrumentId = hybridInstrument->getCurrentPatchId();
+    currentInstrumentName = hybridInstrument->getCurrentPatchName();
+    activeInstrumentType = InstrumentType::HybridInstrument;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(true, std::memory_order_release);
+    useSimpleSynth = false;
+    usingSingleSample = false;
+    usingStandardGmSf2 = false;
+    updateInferredBusGroup();
+
+    DBG("Track " << id << ": Loaded Hybrid Instrument " << currentInstrumentId << " (" << currentInstrumentName << ")");
+    return true;
+}
+
+bool AudioEngine::Track::updateHybridInstrument(const HybridInstrumentPatch& patch,
+                                                const SF2Instrument* sharedMasterSf2)
+{
+    const juce::ScopedLock sl(trackLock);
+    if (activeInstrumentType != InstrumentType::HybridInstrument || !hybridInstrument)
+        return loadHybridInstrument(patch, sharedMasterSf2);
+
+    if (!hybridInstrument->updatePatch(patch, sharedMasterSf2))
+        return false;
+
+    currentInstrumentId = hybridInstrument->getCurrentPatchId();
+    currentInstrumentName = hybridInstrument->getCurrentPatchName();
+    return true;
+}
+
+std::optional<HybridInstrumentPatch> AudioEngine::Track::getHybridInstrumentPatch() const
+{
+    const juce::ScopedLock sl(trackLock);
+    if (activeInstrumentType != InstrumentType::HybridInstrument || !hybridInstrument)
+        return std::nullopt;
+    return hybridInstrument->getCurrentPatch();
 }
 
 bool AudioEngine::Track::setSynthMacro(int macroIndex, float value01)
@@ -2097,6 +2276,14 @@ bool AudioEngine::Track::copySynthScopeSamples(float* dest, int numSamples) cons
     if (dest == nullptr || numSamples <= 0)
         return false;
 
+    if (auto* hybrid = fastHybridInstrument.load(std::memory_order_acquire))
+    {
+        if (fastHybridActive.load(std::memory_order_acquire))
+        {
+            return hybrid->copyScopeSamples(dest, numSamples);
+        }
+    }
+
     if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
     {
         if (fastApolloAnalogActive.load(std::memory_order_acquire))
@@ -2150,6 +2337,7 @@ bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument>
         : currentInstrumentId;
     activeInstrumentType = InstrumentType::HostedPlugin;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
@@ -2234,6 +2422,8 @@ void AudioEngine::Track::resetToDefaultSynth()
         analogSynth->clearDrumCategoryOverrides();
         analogSynth->reset();
     }
+    if (hybridInstrument)
+        hybridInstrument->reset();
     for (auto& m : cachedSynthMacros)
         m.store(0.5f, std::memory_order_relaxed);
     hasCachedSynthMacros.store(false, std::memory_order_relaxed);
@@ -2262,6 +2452,7 @@ void AudioEngine::Track::resetToDefaultSynth()
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     currentInstrumentId = "default_sine";
     currentInstrumentName = "Default (Sine)";
     updateInferredBusGroup();
@@ -2299,6 +2490,8 @@ void AudioEngine::Track::resetToCleanState()
         analogSynth->clearDrumCategoryOverrides();
         analogSynth->reset();
     }
+    if (hybridInstrument)
+        hybridInstrument->reset();
     for (auto& m : cachedSynthMacros)
         m.store(0.5f, std::memory_order_relaxed);
     hasCachedSynthMacros.store(false, std::memory_order_relaxed);
@@ -2338,6 +2531,7 @@ void AudioEngine::Track::resetToCleanState()
     wasSilencedByMix = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     currentInstrumentId.clear();
     currentInstrumentName = "Default (Sine)";
     explicitBusGroup.store(-1, std::memory_order_relaxed);
@@ -2384,6 +2578,7 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         usingStandardGmSf2 = false;
         activeInstrumentType = InstrumentType::MpcSampleTrack;
         fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
         currentInstrumentId = "mpc_pads";
         currentInstrumentName = "Sample Pad Track";
         updateInferredBusGroup();
@@ -2528,6 +2723,7 @@ bool AudioEngine::Track::loadSampleFile(const juce::File& file,
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    fastHybridActive.store(false, std::memory_order_release);
     currentInstrumentId = explicitInstrumentId.isNotEmpty()
         ? explicitInstrumentId
         : ("sample:" + file.getFullPathName());
@@ -11822,6 +12018,14 @@ bool AudioEngine::loadTrackInstrument(int trackIndex,
         if (restoreTrackGmInstrument(trackIndex))
             return true;
     }
+    else if (HybridInstrumentPatch::isHybridInstrumentId(trimmedId))
+    {
+        if (auto resolved = HybridInstrumentPatch::resolveById(trimmedId))
+        {
+            if (loadTrackHybridInstrument(trackIndex, *resolved))
+                return true;
+        }
+    }
     else if (ApolloAnalogSynth::isApolloStudioSynthId(trimmedId))
     {
         if (track->loadApolloAnalogPreset(trimmedId))
@@ -11878,7 +12082,17 @@ bool AudioEngine::loadTrackInstrument(int trackIndex,
         // Catalog item lookup
         if (catItem != nullptr)
         {
-            if (catItem->sourceType == "apollo_analog" || catItem->sourceType == "apollo_studio")
+            if (catItem->sourceType == "apollo_inst")
+            {
+                std::optional<HybridInstrumentPatch> patch;
+                if (catItem->path.trim().isNotEmpty())
+                    patch = HybridInstrumentPatch::loadFromFile(juce::File(catItem->path));
+                if (!patch.has_value())
+                    patch = HybridInstrumentPatch::resolveById(catItem->id);
+                if (patch.has_value() && loadTrackHybridInstrument(trackIndex, *patch))
+                    return true;
+            }
+            else if (catItem->sourceType == "apollo_analog" || catItem->sourceType == "apollo_studio")
             {
                 if (track->loadApolloAnalogPreset(catItem->id))
                     return true;
@@ -12023,6 +12237,70 @@ bool AudioEngine::isTrackUsingApolloAnalog(int trackIndex) const
     if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
         return false;
     return tracks[(size_t)trackIndex]->isUsingApolloAnalog();
+}
+
+bool AudioEngine::isTrackUsingHybridInstrument(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isUsingHybridInstrument();
+}
+
+bool AudioEngine::loadTrackHybridInstrument(int trackIndex, const HybridInstrumentPatch& patch)
+{
+    bool needsSf2 = false;
+    for (const auto& l : patch.layers)
+    {
+        if (l.enabled && l.sourceKind == HybridSourceKind::Sf2Gm)
+        {
+            needsSf2 = true;
+            break;
+        }
+    }
+
+    if (needsSf2 && !hasDefaultGmSoundFontLoaded())
+        ensureDefaultGmSoundFontLoaded();
+
+    const juce::ScopedLock sl(tracksLock);
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+
+    const juce::ScopedLock sf2Lock(defaultGmSf2Lock);
+    const SF2Instrument* master = (defaultGmSf2 && defaultGmSf2->isLoaded()) ? defaultGmSf2.get() : nullptr;
+    return tracks[(size_t)trackIndex]->loadHybridInstrument(patch, master);
+}
+
+bool AudioEngine::updateTrackHybridInstrument(int trackIndex, const HybridInstrumentPatch& patch)
+{
+    bool needsSf2 = false;
+    for (const auto& l : patch.layers)
+    {
+        if (l.enabled && l.sourceKind == HybridSourceKind::Sf2Gm)
+        {
+            needsSf2 = true;
+            break;
+        }
+    }
+
+    if (needsSf2 && !hasDefaultGmSoundFontLoaded())
+        ensureDefaultGmSoundFontLoaded();
+
+    const juce::ScopedLock sl(tracksLock);
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+
+    const juce::ScopedLock sf2Lock(defaultGmSf2Lock);
+    const SF2Instrument* master = (defaultGmSf2 && defaultGmSf2->isLoaded()) ? defaultGmSf2.get() : nullptr;
+    return tracks[(size_t)trackIndex]->updateHybridInstrument(patch, master);
+}
+
+std::optional<HybridInstrumentPatch> AudioEngine::getTrackHybridInstrumentPatch(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return std::nullopt;
+    return tracks[(size_t)trackIndex]->getHybridInstrumentPatch();
 }
 
 bool AudioEngine::isTrackUsingSF2(int trackIndex) const
