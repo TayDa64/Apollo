@@ -2333,7 +2333,15 @@ class MusicGenJSONRPCServer:
                 else dict(resp)
             )
             is_ok = (getattr(resp, "status", None) or resp_dict.get("status")) == "ok"
-            return {"ok": bool(is_ok), **resp_dict}
+            result_payload: Dict[str, Any] = {"ok": bool(is_ok), **resp_dict}
+            last_purity = getattr(provider, "last_purity_report", None)
+            if is_ok and last_purity is not None and hasattr(last_purity, "to_dict"):
+                purity_info = dict(last_purity.to_dict())
+                purity_info["cleanup_actions"] = list(
+                    getattr(provider, "last_purity_cleanup_actions", []) or []
+                )
+                result_payload["purity"] = purity_info
+            return result_payload
         finally:
             if temp_cond_path is not None:
                 try:

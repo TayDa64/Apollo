@@ -39,7 +39,7 @@ import uuid
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, Union, cast
 
 from apollo_colab_kit.schemas.neural_stem import (
     NEURAL_STEM_CONTRACT_VERSION,
@@ -51,6 +51,34 @@ from apollo_colab_kit.schemas.neural_stem import (
     validate_neural_stem_request,
     validate_neural_stem_response,
 )
+
+if TYPE_CHECKING:
+    from .stem_purity import (
+        StemPurityReport,
+        analyze_stem_purity,
+        clean_stem_bleed_wav_bytes,
+    )
+else:
+    try:
+        from .stem_purity import (
+            StemPurityReport,
+            analyze_stem_purity,
+            clean_stem_bleed_wav_bytes,
+        )
+    except ImportError:
+        import importlib.util as _importlib_util
+        import sys as _sys
+
+        _purity_path = Path(__file__).with_name("stem_purity.py")
+        _purity_spec = _importlib_util.spec_from_file_location("apollo_stem_purity_local", _purity_path)
+        if _purity_spec is None or _purity_spec.loader is None:
+            raise
+        _purity_mod = _importlib_util.module_from_spec(_purity_spec)
+        _sys.modules[_purity_spec.name] = _purity_mod
+        _purity_spec.loader.exec_module(_purity_mod)
+        StemPurityReport = _purity_mod.StemPurityReport
+        analyze_stem_purity = _purity_mod.analyze_stem_purity
+        clean_stem_bleed_wav_bytes = _purity_mod.clean_stem_bleed_wav_bytes
 
 
 DEFAULT_STEM_CONFIG_PATH = Path.home() / ".apollo" / "stem_provider.json"
@@ -700,9 +728,13 @@ class NeuralStemProvider:
         config: Optional[StemProviderConfig] = None,
         *,
         callback: Optional[StemCallback] = None,
+        enable_purity_cleanup: bool = True,
     ) -> None:
         self.config = config if config is not None else StemProviderConfig()
         self._callback = callback
+        self.enable_purity_cleanup = bool(enable_purity_cleanup)
+        self.last_purity_report: Optional[StemPurityReport] = None
+        self.last_purity_cleanup_actions: list[str] = []
 
     @classmethod
     def from_saved_config(
@@ -931,9 +963,21 @@ class NeuralStemProvider:
         model_id: str = "",
         license_id: str = "",
     ) -> NeuralStemResponseV1:
+        effective_wav = wav_bytes
+        if self.enable_purity_cleanup:
+            cleaned_wav, _before, after_report, actions = clean_stem_bleed_wav_bytes(
+                wav_bytes, req.role
+            )
+            effective_wav = cleaned_wav
+            self.last_purity_report = after_report
+            self.last_purity_cleanup_actions = list(actions)
+        else:
+            self.last_purity_report = analyze_stem_purity(wav_bytes, req.role)
+            self.last_purity_cleanup_actions = []
+
         target_path = self._target_wav_path(output_dir, req)
         saved_path, sample_rate, duration_sec = validate_and_normalize_wav_bytes(
-            wav_bytes,
+            effective_wav,
             target_path,
             ceiling_linear=DEFAULT_RETURN_STEM_CEILING_LINEAR,
             condition=True,

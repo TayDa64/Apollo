@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple
 
 NEURAL_STEM_CONTRACT_VERSION = "neural_stem_v1"
 ROLE_ADHERENCE_VERSION = "17C"
+STEM_PURITY_VERSION = "24A"
 DEFAULT_MODEL_ID = "ace-step-v1"
 DEFAULT_CHECKPOINT_REPO = "ACE-Step/ACE-Step-v1-3.5B"
 DEFAULT_LICENSE_ID = "Apache-2.0"
@@ -114,6 +115,59 @@ MELODIC_SOLO_ROLES = frozenset(
 )
 
 DEMUCS_BLEED_STRIP_ROLES = frozenset({"brass", "strings", "woodwinds", "vocal_texture"})
+PROMPT_ONLY_BLEED_STRIP_ROLES = frozenset(
+    {
+        "brass",
+        "strings",
+        "woodwinds",
+        "vocal_texture",
+        "choir",
+        "guitar",
+        "lead",
+        "solo",
+        "synth_lead",
+        "pad",
+    }
+)
+PURITY_RETRY_SCORE_THRESHOLD = 0.45
+
+_STEM_PURITY_MOD_CACHE: Optional[Any] = None
+_STEM_PURITY_MOD_LOADED = False
+
+
+def _get_stem_purity_module() -> Optional[Any]:
+    """Lazily load pure-stdlib ``multimodal_gen.synthesizers.stem_purity`` when inside repo.
+
+    Returns ``None`` cleanly when this script is copied standalone to Google Colab
+    without the Apollo repository (zero top-level heavy imports preserved).
+    """
+    global _STEM_PURITY_MOD_CACHE, _STEM_PURITY_MOD_LOADED
+    if _STEM_PURITY_MOD_LOADED:
+        return _STEM_PURITY_MOD_CACHE
+    _STEM_PURITY_MOD_LOADED = True
+    try:
+        import importlib
+
+        _STEM_PURITY_MOD_CACHE = importlib.import_module("multimodal_gen.synthesizers.stem_purity")
+        return _STEM_PURITY_MOD_CACHE
+    except Exception:
+        pass
+    try:
+        repo_root = Path(__file__).resolve().parents[1]
+        purity_file = repo_root / "multimodal_gen" / "synthesizers" / "stem_purity.py"
+        if purity_file.is_file():
+            import importlib.util
+            import sys
+
+            spec = importlib.util.spec_from_file_location("apollo_stem_purity_runtime", purity_file)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+                _STEM_PURITY_MOD_CACHE = mod
+    except Exception:
+        _STEM_PURITY_MOD_CACHE = None
+    return _STEM_PURITY_MOD_CACHE
 
 ROLE_TARGET_LUFS: Dict[str, float] = {
     "strings": -18.0,
@@ -707,23 +761,28 @@ def strip_bleed_with_demucs(
     enabled: bool = True,
     piano_attenuation_db: float = -18.0,
     status_out: Optional[Dict[str, Any]] = None,
+    bleed_detected: bool = False,
 ) -> Tuple[bytes, bool]:
     """Optionally attenuate piano/rhythm bleed using lazy-imported Demucs (``htdemucs_6s``).
 
-    Active ONLY when ``enabled=True``, ``audio2audio_enabled=True``, ``role`` is a
-    non-keyboard melodic role (``brass``, ``strings``, ``woodwinds``, ``vocal_texture``),
-    and ``demucs`` + ``torch`` are installed in the runtime venv. Gracefully no-ops
-    returning ``(wav_bytes, False)`` with zero error when Demucs is absent or when
-    Demucs collapses an audible stem into silence.
+    Active when ``enabled=True`` and either:
+    - ``audio2audio_enabled=True`` for ``DEMUCS_BLEED_STRIP_ROLES``
+      (``brass``, ``strings``, ``woodwinds``, ``vocal_texture``), OR
+    - ``bleed_detected=True`` (purity gate flagged multi-instrument bleed in
+      ``prompt_only`` mode) for ``PROMPT_ONLY_BLEED_STRIP_ROLES``.
+
+    Gracefully no-ops returning ``(wav_bytes, False)`` with zero error when
+    Demucs is absent, uncached offline, or collapses an audible stem into silence.
     """
     if status_out is not None:
         status_out["demucs_rejected_silence"] = False
 
-    if not enabled or not audio2audio_enabled:
+    if not enabled or (not audio2audio_enabled and not bleed_detected):
         return wav_bytes, False
 
     norm_role = str(role or "").strip().lower()
-    if norm_role not in DEMUCS_BLEED_STRIP_ROLES:
+    allowed_roles = PROMPT_ONLY_BLEED_STRIP_ROLES if bleed_detected else DEMUCS_BLEED_STRIP_ROLES
+    if norm_role not in allowed_roles:
         return wav_bytes, False
 
     try:
@@ -751,8 +810,10 @@ def strip_bleed_with_demucs(
         origin_cpu = _to_cpu_detached(origin if origin is not None else wav_tensor)
         separated_cpu = {k: _to_cpu_detached(v) for k, v in separated.items() if v is not None}
 
-        if norm_role == "vocal_texture" and "vocals" in separated_cpu:
+        if norm_role in ("vocal_texture", "choir") and "vocals" in separated_cpu:
             chosen = separated_cpu["vocals"]
+        elif norm_role == "guitar" and "guitar" in separated_cpu:
+            chosen = separated_cpu["guitar"]
         else:
             other = separated_cpu.get("other")
             drums = separated_cpu.get("drums")
@@ -1353,9 +1414,15 @@ def _resample_pcm_frames(
 
 
 def _strip_competing_instruments_for_role(prompt: str, role: str) -> str:
-    """Remove competing orchestral instrument nouns from inherited song context for brass stems."""
+    """Remove competing instrument nouns from inherited song context across all 14 stem roles."""
     text = str(prompt or "").strip()
-    if not text or role != "brass":
+    if not text:
+        return text
+    purity_mod = _get_stem_purity_module()
+    if purity_mod is not None and hasattr(purity_mod, "strip_competing_instruments_for_role"):
+        return str(purity_mod.strip_competing_instruments_for_role(text, role))
+    # Standalone Colab fallback when repository module is absent
+    if role != "brass":
         return text
     cleaned = _BRASS_COMPETING_INSTRUMENTS_RE.sub("", text)
     if cleaned == text:
@@ -1462,6 +1529,7 @@ class AceStepRuntime:
         isolate_stem: str = "auto",
         idle_offload_seconds: int = DEFAULT_IDLE_OFFLOAD_SECONDS,
         target_lufs: str = "auto",
+        purity_retry_enabled: bool = True,
     ) -> None:
         self.model_id = model_id or DEFAULT_MODEL_ID
         self.checkpoint_dir = checkpoint_dir
@@ -1470,6 +1538,7 @@ class AceStepRuntime:
         self.infer_steps = max(8, int(infer_steps))
         self.isolate_stem = isolate_stem if isolate_stem in ("auto", "demucs", "off") else "auto"
         self.target_lufs = str(target_lufs or "auto").strip() or "auto"
+        self.purity_retry_enabled = bool(purity_retry_enabled)
         self.license_id = DEFAULT_LICENSE_ID
 
         self._state_lock = threading.RLock()
@@ -1848,6 +1917,7 @@ class AceStepRuntime:
             "requests_served": int(self.requests_served),
             "active_requests": int(self.active_requests),
             "role_adherence_version": ROLE_ADHERENCE_VERSION,
+            "stem_purity_version": STEM_PURITY_VERSION,
             "script_sha256": SCRIPT_SHA256,
             "pid": os.getpid(),
         }
@@ -1915,31 +1985,38 @@ class AceStepRuntime:
         role: str,
         *,
         audio2audio_enabled: bool = False,
+        bleed_detected: bool = False,
     ) -> Tuple[bytes, bool]:
         """Optionally isolate the target stem with lazy-imported Demucs on GPU.
 
         Always falls back cleanly to ``wav_bytes`` if ``demucs`` is unavailable,
-        ``self.isolate_stem == "off"``, ``self.isolate_stem == "auto"`` in
-        ``prompt_only`` mode (``audio2audio_enabled=False``), or when Demucs
-        collapses an audible stem into silence. For non-keyboard melodic roles
-        during A2A, runs ``strip_bleed_with_demucs`` (``htdemucs_6s``) to
-        attenuate piano/rhythm bleed.
+        ``self.isolate_stem == "off"``, ``self.isolate_stem == "auto"`` on a clean
+        ``prompt_only`` stem (``audio2audio_enabled=False`` and ``bleed_detected=False``),
+        or when Demucs collapses an audible stem into silence. Runs
+        ``strip_bleed_with_demucs`` (``htdemucs_6s``) during A2A for melodic roles
+        AND conditionally during ``prompt_only`` whenever the purity analyzer flags
+        multi-instrument bleed.
         """
         self._last_demucs_rejected_silence = False
         if self.isolate_stem == "off":
             return wav_bytes, False
-        if self.isolate_stem == "auto" and not audio2audio_enabled:
+        if self.isolate_stem == "auto" and not audio2audio_enabled and not bleed_detected:
             return wav_bytes, False
 
         norm_role = str(role or "lead").strip().lower()
-        if audio2audio_enabled and norm_role in DEMUCS_BLEED_STRIP_ROLES:
+        should_bleed_strip = (
+            (audio2audio_enabled and norm_role in DEMUCS_BLEED_STRIP_ROLES)
+            or (bleed_detected and norm_role in PROMPT_ONLY_BLEED_STRIP_ROLES)
+        )
+        if should_bleed_strip:
             strip_status: Dict[str, Any] = {}
             stripped_wav, applied = strip_bleed_with_demucs(
                 wav_bytes,
                 role=norm_role,
-                audio2audio_enabled=True,
+                audio2audio_enabled=audio2audio_enabled,
                 enabled=True,
                 status_out=strip_status,
+                bleed_detected=bleed_detected,
             )
             if strip_status.get("demucs_rejected_silence"):
                 self._last_demucs_rejected_silence = True
@@ -2210,14 +2287,124 @@ class AceStepRuntime:
                         audio2audio_enabled = False
                         silence_fallback_triggered = True
 
+                    purity_mod = _get_stem_purity_module()
+                    raw_purity = (
+                        purity_mod.analyze_stem_purity(raw_wav, role)
+                        if purity_mod is not None
+                        else None
+                    )
+                    bleed_detected = bool(raw_purity is not None and raw_purity.needs_bleed_strip)
+
                     isolated_wav, demucs_applied = self._maybe_isolate_stem(
                         raw_wav,
                         role,
                         audio2audio_enabled=audio2audio_enabled,
+                        bleed_detected=bleed_detected,
                     )
                     demucs_rejected_silence = bool(self._last_demucs_rejected_silence)
+
+                    # Zero-VRAM role-aware spectral cleanup (zero-copy pass-through on clean stems)
+                    spectral_cleanup_actions: list[str] = []
+                    post_clean_purity = raw_purity
+                    if purity_mod is not None:
+                        cleaned_wav, _, post_clean_purity, spectral_cleanup_actions = (
+                            purity_mod.clean_stem_bleed_wav_bytes(isolated_wav, role)
+                        )
+                    else:
+                        cleaned_wav = isolated_wav
+
+                    # Optional 1-shot clean-seed purity retry ONLY if stem remains severely
+                    # contaminated after Demucs + spectral cleanup (0 extra GPU work on clean stems).
+                    purity_retry_triggered = False
+                    severe_remaining_bleed = bool(
+                        self.purity_retry_enabled
+                        and not silence_fallback_triggered
+                        and purity_mod is not None
+                        and post_clean_purity is not None
+                        and post_clean_purity.purity_score < PURITY_RETRY_SCORE_THRESHOLD
+                        and any(
+                            flag in ("sub_bass_bleed", "percussive_drum_bleed", "high_band_bleed")
+                            for flag in post_clean_purity.bleed_flags
+                        )
+                    )
+                    if severe_remaining_bleed and purity_mod is not None and post_clean_purity is not None:
+                        retry_seed = ((int(seed) + 104729) & 0x7FFFFFFF) or 1
+                        retry_a2a = compute_ace_step_a2a_params(
+                            role=role,
+                            base_infer_step=self.infer_steps,
+                            guidance_scale=min(10.5, float(a2a["effective_guidance_scale"])),
+                            audio2audio_enable=False,
+                            conditioning_mix_level=0.0,
+                            conditioning_mode="prompt_only",
+                            cfg_type="apg",
+                            pipeline_params=sig_params,
+                        )
+                        retry_caption = build_ace_step_caption(
+                            payload, conditioning_mode="prompt_only"
+                        )
+                        purity_retry_wav = Path(tmp_dir) / "generated_stem_purity_retry.wav"
+                        purity_retry_kwargs: Dict[str, Any] = {
+                            "audio_duration": duration_seconds,
+                            "prompt": retry_caption,
+                            "lyrics": "[instrumental]",
+                            "infer_step": retry_a2a["effective_infer_step"],
+                            "guidance_scale": retry_a2a["effective_guidance_scale"],
+                            "manual_seeds": [retry_seed],
+                            "save_path": str(purity_retry_wav),
+                        }
+                        if retry_a2a["include_negative_prompt"] and retry_a2a["negative_prompt"]:
+                            purity_retry_kwargs["negative_prompt"] = (
+                                "full band mix, accompaniment, background instruments, "
+                                + str(retry_a2a["negative_prompt"])
+                            )
+                        if "cfg_type" in sig_params:
+                            purity_retry_kwargs["cfg_type"] = "apg"
+                        if "use_erg_tag" in sig_params:
+                            purity_retry_kwargs["use_erg_tag"] = True
+                        if "audio2audio_enable" in sig_params:
+                            purity_retry_kwargs["audio2audio_enable"] = False
+                        if "task" in sig_params:
+                            purity_retry_kwargs["task"] = "text2music"
+                        if retry_a2a["include_guidance_interval"] and "guidance_interval" in sig_params:
+                            purity_retry_kwargs["guidance_interval"] = retry_a2a["guidance_interval"]
+
+                        try:
+                            p_result = self._pipeline(**purity_retry_kwargs)
+                            cand_wav: Optional[bytes] = None
+                            if purity_retry_wav.is_file() and purity_retry_wav.stat().st_size >= 44:
+                                cand_wav = purity_retry_wav.read_bytes()
+                            elif isinstance(p_result, (list, tuple)) and p_result:
+                                cand_path = Path(str(p_result[0]))
+                                if cand_path.is_file():
+                                    cand_wav = cand_path.read_bytes()
+                            if cand_wav is not None:
+                                cand_peak, cand_rms = _measure_wav_peak_and_rms_dbfs(cand_wav)
+                                if (
+                                    cand_peak >= STEM_FINAL_SILENCE_PEAK_DBFS
+                                    and cand_rms >= STEM_FINAL_SILENCE_RMS_DBFS
+                                ):
+                                    cand_raw_purity = purity_mod.analyze_stem_purity(cand_wav, role)
+                                    cand_iso, cand_demucs = self._maybe_isolate_stem(
+                                        cand_wav,
+                                        role,
+                                        audio2audio_enabled=False,
+                                        bleed_detected=bool(cand_raw_purity.needs_bleed_strip),
+                                    )
+                                    cand_clean, _, cand_post_purity, cand_actions = (
+                                        purity_mod.clean_stem_bleed_wav_bytes(cand_iso, role)
+                                    )
+                                    if cand_post_purity.purity_score > post_clean_purity.purity_score + 0.02:
+                                        cleaned_wav = cand_clean
+                                        post_clean_purity = cand_post_purity
+                                        spectral_cleanup_actions = cand_actions
+                                        demucs_applied = bool(cand_demucs)
+                                        seed = retry_seed
+                                        purity_retry_triggered = True
+                        except Exception:
+                            pass
+
                     calibrated_wav = _calibrate_stem_loudness_pcm(
-                        isolated_wav,
+                        cleaned_wav,
                         role,
                         target_lufs_setting=self.target_lufs,
                     )
@@ -2235,6 +2422,11 @@ class AceStepRuntime:
                             f"Generated stem audio was silent "
                             f"(peak={final_peak_dbfs:.1f} dBFS, rms={final_rms_dbfs:.1f} dBFS)"
                         )
+                    final_purity = (
+                        purity_mod.analyze_stem_purity(conformed_wav, role)
+                        if purity_mod is not None
+                        else None
+                    )
                     metadata: Dict[str, Any] = {
                         "seed": int(seed),
                         "effective_infer_step": int(a2a["effective_infer_step"]),
@@ -2253,6 +2445,14 @@ class AceStepRuntime:
                         "final_peak_dbfs": round(float(final_peak_dbfs), 2),
                         "final_rms_dbfs": round(float(final_rms_dbfs), 2),
                         "role_adherence_version": ROLE_ADHERENCE_VERSION,
+                        "stem_purity_version": STEM_PURITY_VERSION,
+                        "purity_score_raw": round(float(raw_purity.purity_score), 4) if raw_purity is not None else 1.0,
+                        "purity_score_final": round(float(final_purity.purity_score), 4) if final_purity is not None else 1.0,
+                        "purity_bleed_flags_raw": list(raw_purity.bleed_flags) if raw_purity is not None else [],
+                        "purity_bleed_flags_final": list(final_purity.bleed_flags) if final_purity is not None else [],
+                        "spectral_cleanup_applied": bool(spectral_cleanup_actions),
+                        "spectral_cleanup_actions": list(spectral_cleanup_actions),
+                        "purity_retry_triggered": bool(purity_retry_triggered),
                     }
                     with self._state_lock:
                         self.requests_served += 1
