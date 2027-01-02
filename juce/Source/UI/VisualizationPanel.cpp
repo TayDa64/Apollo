@@ -3718,7 +3718,23 @@ void VisualizationPanel::openGrandInstrumentDesignerForTrack(int trackIndex, con
         auto& catalog = safeThis->audioEngine.getInstrumentCatalog();
         catalog.registerUserHybridPatch(patch, outFile);
         catalog.saveToDisk();
-        outMessage = "Saved " + patch.id + " (" + outFile.getFileName() + ") and indexed in Catalog";
+
+        // Immediately sync Track Header dropdowns & "Search Instruments..." without requiring restart
+        std::vector<UI::InstrumentMenuItem> catalogMenuItems;
+        const auto& allItems = catalog.getAllItems();
+        catalogMenuItems.reserve(allItems.size());
+        for (const auto& item : allItems)
+        {
+            UI::InstrumentMenuItem menuItem;
+            menuItem.id = item.id;
+            menuItem.name = item.displayName;
+            menuItem.category = item.family;
+            menuItem.collection = item.packName;
+            catalogMenuItems.push_back(std::move(menuItem));
+        }
+        safeThis->setAdditionalInstrumentMenuItems(catalogMenuItems);
+
+        outMessage = "Saved " + patch.id + " (" + outFile.getFileName() + ") and synced to Track Headers";
         return true;
     };
 

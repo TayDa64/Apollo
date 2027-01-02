@@ -696,6 +696,43 @@ void testG18B03SavedSampleKitsDropdownAndLabel(const juce::File& tempRoot)
     EXPECT(targetNode.getProperty(Project::IDs::mpcKitName).toString() == "Neural Strings");
     EXPECT(targetNode.getProperty(Project::IDs::mpcKitPath).toString().endsWithIgnoreCase("Neural Strings.xpm"));
     EXPECT(targetNode.getChildWithName(Project::IDs::MPC_PADS).isValid());
+
+    // Saved .apollo_inst custom instruments appear live in Track Header "Apollo Hybrid & Custom" submenu
+    const auto tempHybridDir = tempRoot.getChildFile("g03_user_hybrids");
+    tempHybridDir.createDirectory();
+    UI::TrackHeaderComponent::setSavedHybridInstrumentsDirectoryOverrideForTest(tempHybridDir);
+    auto customPatch = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches().front();
+    customPatch.id = "user_inst:golden_velvet_grand";
+    customPatch.displayName = "Golden Velvet Grand";
+    customPatch.family = "Keys";
+    EXPECT(mmg::HybridInstrumentPatch::saveToFile(
+        customPatch, tempHybridDir.getChildFile("golden_velvet_grand.apollo_inst")));
+
+    const auto hybridNames = targetHdr->getSavedHybridInstrumentNamesForTest();
+    EXPECT(hybridNames.size() == 1);
+    EXPECT(hybridNames.contains("Golden Velvet Grand"));
+
+    bool foundHybridSubmenu = false;
+    if (auto* rootMenu = targetHdr->getInstrumentRootMenuForTest())
+    {
+        juce::PopupMenu::MenuItemIterator it(*rootMenu);
+        while (it.next())
+        {
+            if (it.getItem().subMenu != nullptr
+                && it.getItem().text.startsWith("Apollo Hybrid & Custom ("))
+            {
+                foundHybridSubmenu = true;
+                break;
+            }
+        }
+    }
+    EXPECT(foundHybridSubmenu);
+
+    EXPECT(targetHdr->selectSavedHybridInstrumentForTest("Golden Velvet Grand"));
+    pumpJuceMessageQueue(12);
+    EXPECT(targetHdr->getSelectedInstrumentId() == "user_inst:golden_velvet_grand");
+    EXPECT(targetHdr->getDisplayedInstrumentName() == "Golden Velvet Grand");
+    UI::TrackHeaderComponent::setSavedHybridInstrumentsDirectoryOverrideForTest(juce::File());
 }
 
 //==============================================================================

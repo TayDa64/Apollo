@@ -11,6 +11,7 @@
 #include "TrackHeaderComponent.h"
 #include "../Mixer/MixerFaderLaw.h"
 #include "../../Audio/ApolloAnalogSynth.h"
+#include "../../Audio/HybridInstrument.h"
 #include "../../Audio/MpcPadSampler.h"
 #include "../Theme/ThemeManager.h"
 #include "../Theme/LayoutConstants.h"
@@ -36,10 +37,19 @@ constexpr int kInstalledVst3EmptyHintId = 1001999;
 constexpr int kInstalledVst3BaseId = 1002000;
 constexpr int kSavedUserKitEmptyHintId = 1002999;
 constexpr int kSavedUserKitBaseId = 1003000;
+constexpr int kApolloHybridFactoryBaseId = 1004000;
+constexpr int kApolloHybridUserEmptyHintId = 1004499;
+constexpr int kApolloHybridUserBaseId = 1004500;
 constexpr int kInstrumentMenuItemBaseId = 200000;
 constexpr int kMaxSearchResults = 120;
 
 juce::File& savedUserKitsDirOverrideStorage()
+{
+    static juce::File overrideDir;
+    return overrideDir;
+}
+
+juce::File& savedHybridInstrumentsDirOverrideStorage()
 {
     static juce::File overrideDir;
     return overrideDir;
@@ -259,6 +269,79 @@ void appendApolloStudioSubmenu(juce::PopupMenu& targetMenu, const juce::String& 
     }
 
     targetMenu.addSubMenu("Apollo Studio (" + juce::String((int)presets.size()) + ")", studioMenu, true);
+}
+
+juce::String formatApolloHybridDisplayName(
+    const juce::String& instrumentId,
+    const std::vector<TrackHeaderComponent::SavedHybridInstrumentEntry>& savedUserPatches)
+{
+    for (const auto& entry : savedUserPatches)
+    {
+        if (entry.id.equalsIgnoreCase(instrumentId) && entry.displayName.isNotEmpty())
+            return entry.displayName;
+    }
+
+    const auto& overrideDir = savedHybridInstrumentsDirOverrideStorage();
+    const auto userDir = overrideDir.isDirectory()
+        ? overrideDir
+        : mmg::HybridInstrumentPatch::getDefaultInstrumentsDir();
+    if (const auto resolved = mmg::HybridInstrumentPatch::resolveById(instrumentId, userDir))
+    {
+        if (resolved->displayName.isNotEmpty())
+            return resolved->displayName;
+    }
+
+    auto slug = instrumentId.fromFirstOccurrenceOf(":", false, false).replaceCharacter('_', ' ').trim();
+    if (slug.isEmpty())
+        return "Apollo Hybrid";
+    return slug;
+}
+
+void appendApolloHybridSubmenu(
+    juce::PopupMenu& targetMenu,
+    const std::vector<TrackHeaderComponent::SavedHybridInstrumentEntry>& savedUserPatches,
+    const juce::String& selectedInstrumentId)
+{
+    const auto factoryPatches = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches();
+    juce::PopupMenu hybridMenu;
+
+    hybridMenu.addSectionHeader("My Custom Instruments (.apollo_inst)");
+    if (savedUserPatches.empty())
+    {
+        hybridMenu.addItem(kApolloHybridUserEmptyHintId,
+                           "(No saved custom instruments yet - click Design to create one)",
+                           false,
+                           false);
+    }
+    else
+    {
+        for (int i = 0; i < (int)savedUserPatches.size(); ++i)
+        {
+            const auto& entry = savedUserPatches[(size_t)i];
+            const juce::String label = entry.family.isNotEmpty()
+                ? (entry.displayName + " [" + entry.family + "]")
+                : entry.displayName;
+            hybridMenu.addItem(kApolloHybridUserBaseId + i,
+                               label,
+                               true,
+                               selectedInstrumentId.equalsIgnoreCase(entry.id));
+        }
+    }
+
+    hybridMenu.addSeparator();
+    hybridMenu.addSectionHeader("Built-In Hybrid Archetypes (" + juce::String((int)factoryPatches.size()) + ")");
+    for (int i = 0; i < (int)factoryPatches.size(); ++i)
+    {
+        const auto& preset = factoryPatches[(size_t)i];
+        const juce::String label = preset.displayName + " [" + preset.family + "]";
+        hybridMenu.addItem(kApolloHybridFactoryBaseId + i,
+                           label,
+                           true,
+                           selectedInstrumentId.equalsIgnoreCase(preset.id));
+    }
+
+    const int totalCount = (int)savedUserPatches.size() + (int)factoryPatches.size();
+    targetMenu.addSubMenu("Apollo Hybrid & Custom (" + juce::String(totalCount) + ")", hybridMenu, true);
 }
 
 // Audio input selector ComboBox IDs
@@ -909,7 +992,8 @@ void TrackHeaderComponent::updatePluginEditorButtonVisibility()
 void TrackHeaderComponent::updateSynthInspectorButtonVisibility()
 {
     const bool shouldShow = (trackType != TrackType::Audio)
-        && mmg::ApolloAnalogSynth::isApolloStudioSynthId(selectedInstrumentId);
+        && (mmg::ApolloAnalogSynth::isApolloStudioSynthId(selectedInstrumentId)
+            || mmg::HybridInstrumentPatch::isHybridInstrumentId(selectedInstrumentId));
     if (synthInspectorButton.isVisible() != shouldShow)
     {
         synthInspectorButton.setVisible(shouldShow);
@@ -1928,10 +2012,62 @@ void TrackHeaderComponent::setSavedUserKitsDirectoryOverrideForTest(const juce::
     savedUserKitsDirOverrideStorage() = dir;
 }
 
+void TrackHeaderComponent::setSavedHybridInstrumentsDirectoryOverrideForTest(const juce::File& dir)
+{
+    savedHybridInstrumentsDirOverrideStorage() = dir;
+}
+
 void TrackHeaderComponent::refreshSavedUserKits()
 {
     const auto& overrideDir = savedUserKitsDirOverrideStorage();
     savedUserKits = mmg::MpcPadSampler::scanSavedUserKits(overrideDir);
+}
+
+void TrackHeaderComponent::refreshSavedHybridInstruments()
+{
+    const auto& overrideDir = savedHybridInstrumentsDirOverrideStorage();
+    const auto userDir = overrideDir.isDirectory()
+        ? overrideDir
+        : mmg::HybridInstrumentPatch::getDefaultInstrumentsDir();
+    const auto loaded = mmg::HybridInstrumentPatch::loadAllUserPatches(userDir);
+    savedHybridInstruments.clear();
+    savedHybridInstruments.reserve(loaded.size());
+    for (const auto& patch : loaded)
+    {
+        SavedHybridInstrumentEntry entry;
+        entry.id = patch.id;
+        entry.displayName = patch.displayName;
+        entry.family = patch.family;
+        savedHybridInstruments.push_back(std::move(entry));
+    }
+}
+
+bool TrackHeaderComponent::selectSavedHybridInstrumentForTest(const juce::String& nameOrId)
+{
+    rebuildInstrumentCombo(true);
+    const juce::String target = nameOrId.trim();
+    if (target.isEmpty())
+        return false;
+
+    for (int i = 0; i < (int)savedHybridInstruments.size(); ++i)
+    {
+        const auto& entry = savedHybridInstruments[(size_t)i];
+        if (entry.id.equalsIgnoreCase(target) || entry.displayName.equalsIgnoreCase(target))
+        {
+            instrumentCombo.setSelectedId(kApolloHybridUserBaseId + i, juce::sendNotificationSync);
+            return true;
+        }
+    }
+    return false;
+}
+
+juce::StringArray TrackHeaderComponent::getSavedHybridInstrumentNamesForTest()
+{
+    rebuildInstrumentCombo(true);
+    juce::StringArray names;
+    for (const auto& entry : savedHybridInstruments)
+        names.add(entry.displayName);
+    return names;
 }
 
 bool TrackHeaderComponent::selectSavedUserKitForTest(const juce::String& kitNameOrPath)
@@ -2035,10 +2171,12 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
 
         if (includeCatalogSubmenus)
         {
+            refreshSavedHybridInstruments();
             rootMenu->addSeparator();
             rootMenu->addSectionHeader("Built-In Synth");
             appendApolloAnalogSubmenu(*rootMenu, selectedInstrumentId);
             appendApolloStudioSubmenu(*rootMenu, selectedInstrumentId);
+            appendApolloHybridSubmenu(*rootMenu, savedHybridInstruments, selectedInstrumentId);
             appendInstalledVst3Submenu(*rootMenu, installedVst3Plugins, selectedInstrumentId);
 
             rootMenu->addSeparator();
@@ -2188,6 +2326,33 @@ void TrackHeaderComponent::onInstrumentSelected()
         }
     }
 
+    {
+        const auto factoryHybrids = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches();
+        if (selectedId >= kApolloHybridFactoryBaseId
+            && selectedId < kApolloHybridFactoryBaseId + (int)factoryHybrids.size())
+        {
+            const auto& chosen = factoryHybrids[(size_t)(selectedId - kApolloHybridFactoryBaseId)];
+            selectedInstrumentId = chosen.id;
+            rebuildInstrumentCombo(false);
+            setSelectedInstrument(selectedInstrumentId);
+            listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
+            syncToProjectState();
+            return;
+        }
+    }
+
+    if (selectedId >= kApolloHybridUserBaseId
+        && selectedId < kApolloHybridUserBaseId + (int)savedHybridInstruments.size())
+    {
+        const auto& chosen = savedHybridInstruments[(size_t)(selectedId - kApolloHybridUserBaseId)];
+        selectedInstrumentId = chosen.id;
+        rebuildInstrumentCombo(false);
+        setSelectedInstrument(selectedInstrumentId);
+        listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
+        syncToProjectState();
+        return;
+    }
+
     if (selectedId >= kSavedUserKitBaseId
         && selectedId < kSavedUserKitBaseId + (int)savedUserKits.size())
     {
@@ -2292,6 +2457,8 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
     juce::PopupMenu menu;
     appendApolloAnalogSubmenu(menu, selectedInstrumentId);
     appendApolloStudioSubmenu(menu, selectedInstrumentId);
+    refreshSavedHybridInstruments();
+    appendApolloHybridSubmenu(menu, savedHybridInstruments, selectedInstrumentId);
     appendInstalledVst3Submenu(menu, installedVst3Plugins, selectedInstrumentId);
     menu.addSeparator();
     menu.addItem(kSearchMenuResultId, "Search Instruments...");
@@ -2341,6 +2508,33 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
                     safeThis->syncToProjectState();
                     return;
                 }
+            }
+
+            {
+                const auto factoryHybrids = mmg::HybridInstrumentPatch::getBuiltInFactoryPatches();
+                if (result >= kApolloHybridFactoryBaseId
+                    && result < kApolloHybridFactoryBaseId + (int)factoryHybrids.size())
+                {
+                    const auto& chosen = factoryHybrids[(size_t)(result - kApolloHybridFactoryBaseId)];
+                    safeThis->selectedInstrumentId = chosen.id;
+                    safeThis->rebuildInstrumentCombo(false);
+                    safeThis->setSelectedInstrument(safeThis->selectedInstrumentId);
+                    safeThis->listeners.call(&Listener::trackInstrumentChanged, safeThis.getComponent(), safeThis->selectedInstrumentId);
+                    safeThis->syncToProjectState();
+                    return;
+                }
+            }
+
+            if (result >= kApolloHybridUserBaseId
+                && result < kApolloHybridUserBaseId + (int)safeThis->savedHybridInstruments.size())
+            {
+                const auto& chosen = safeThis->savedHybridInstruments[(size_t)(result - kApolloHybridUserBaseId)];
+                safeThis->selectedInstrumentId = chosen.id;
+                safeThis->rebuildInstrumentCombo(false);
+                safeThis->setSelectedInstrument(safeThis->selectedInstrumentId);
+                safeThis->listeners.call(&Listener::trackInstrumentChanged, safeThis.getComponent(), safeThis->selectedInstrumentId);
+                safeThis->syncToProjectState();
+                return;
             }
 
             if (result >= kInstalledVst3BaseId
@@ -2534,6 +2728,9 @@ juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
 
     if (isApolloStudioId(selectedInstrumentId))
         return formatApolloStudioDisplayName(selectedInstrumentId);
+
+    if (mmg::HybridInstrumentPatch::isHybridInstrumentId(selectedInstrumentId))
+        return formatApolloHybridDisplayName(selectedInstrumentId, savedHybridInstruments);
 
     if (isVst3InstrumentId(selectedInstrumentId))
         return formatVst3DisplayName(selectedInstrumentId, installedVst3Plugins, sharedCatalog);

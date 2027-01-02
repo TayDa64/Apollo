@@ -205,9 +205,21 @@ public:
     /** Slice 18B: Override Saved Sample Kits scan directory for isolated deterministic tests. */
     static void setSavedUserKitsDirectoryOverrideForTest(const juce::File& dir);
 
+    struct SavedHybridInstrumentEntry
+    {
+        juce::String id;
+        juce::String displayName;
+        juce::String family;
+    };
+
+    /** Override saved .apollo_inst instruments scan directory for isolated deterministic tests. */
+    static void setSavedHybridInstrumentsDirectoryOverrideForTest(const juce::File& dir);
+
     /** Slice 18B: Headless test helpers for Saved Sample Kits popup menu inspection & selection. */
     bool selectSavedUserKitForTest(const juce::String& kitNameOrPath);
     juce::StringArray getSavedUserKitNamesForTest();
+    bool selectSavedHybridInstrumentForTest(const juce::String& nameOrId);
+    juce::StringArray getSavedHybridInstrumentNamesForTest();
     juce::PopupMenu* getInstrumentRootMenuForTest();
     
     //==============================================================================
@@ -297,6 +309,7 @@ private:
     juce::String cachedMpcKitName;
     juce::String cachedMpcKitPath;
     std::vector<juce::File> savedUserKits;
+    std::vector<SavedHybridInstrumentEntry> savedHybridInstruments;
     std::vector<InstrumentMenuItem> expansionInstrumentItems;
     std::vector<InstrumentMenuItem> additionalInstrumentItems;
     std::vector<std::pair<juce::String, juce::String>> installedVst3Plugins;
@@ -398,6 +411,7 @@ private:
     void onNameEdited();
     void onInstrumentSelected();
     void refreshSavedUserKits();
+    void refreshSavedHybridInstruments();
     void rebuildInstrumentCombo(bool includeCatalogSubmenus = false);
     void ensureCatalogPopupPopulated();
     void showInstrumentBrowserMenu();
